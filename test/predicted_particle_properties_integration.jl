@@ -6,14 +6,19 @@ using Breeze
 using Breeze.AtmosphereModels: AtmosphereModels, condensate_liquid_fraction, microphysical_velocities,
                                sedimentation_velocity
 using Breeze.Thermodynamics: MoistureMassFractions, LiquidIcePotentialTemperatureState
+using Breeze.Utils: ApproximateDivision, divide, safe_divide, @withmath
 using Breeze.Microphysics.PredictedParticleProperties: AerosolActivation,
                                                        AerosolMode,
                                                        FastArithmetic,
+                                                       ComputedSpecificQuantities,
                                                        IEEEArithmetic,
                                                        PredictedParticlePropertiesMicrophysics,
+                                                       StoredSpecificQuantities,
                                                        fastmath_architecture,
                                                        fastmath_device,
-                                                       p3_kernel_architecture
+                                                       p3_grid_state_and_rime,
+                                                       p3_kernel_architecture,
+                                                       tendency_specific_quantities
 using Breeze.ParcelModels: step_parcel_state!
 using GPUArraysCore: @allowscalar
 
@@ -890,7 +895,7 @@ end
         @test fastmath_architecture(GPU(device)).device == FastMathCapableDevice(true, false, true)
 
         # A fast-math model steps, and stays close to the IEEE model.
-        function stepped_rain(fastmath)
+        function stepped_rain(; options...)
             grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4), extent = (100, 100, 100))
             constants = ThermodynamicConstants(FT)
             reference_state = ReferenceState(grid, constants;
@@ -898,14 +903,87 @@ end
                                              potential_temperature = FT(285))
             model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state),
                                     thermodynamic_constants = constants,
-                                    microphysics = PredictedParticlePropertiesMicrophysics(FT; fastmath))
+                                    microphysics = PredictedParticlePropertiesMicrophysics(FT; options...))
             set!(model; θ = FT(285), qᵛ = FT(0.01), qᶜˡ = FT(0.003), qʳ = FT(0.001),
                  enforce_mass_conservation = false)
             time_step!(model, 1)
             return Array(interior(model.microphysical_fields.qʳ))
         end
-        qʳ_fast = stepped_rain(true)
+        qʳ_fast = stepped_rain(fastmath = true)
+        qʳ_ieee = stepped_rain()
         @test all(isfinite, qʳ_fast)
-        @test qʳ_fast ≈ stepped_rain(false) rtol = 1e-3
+        @test qʳ_fast ≈ qʳ_ieee rtol = 1e-3
+
+        # Approximate division is a separate option: it changes Float32 divisions on GPUs and
+        # nothing else, so the architecture is unchanged, and a Float64 model (or any model on a
+        # CPU) reproduces the IEEE model exactly.
+        approximate = PredictedParticlePropertiesMicrophysics(FT; arithmetic = ApproximateDivision())
+        @test approximate.arithmetic isa ApproximateDivision
+        @test occursin("approximate division", sprint(show, approximate))
+        @test p3_kernel_architecture(ApproximateDivision(), GPU(device)).device === device
+        @test stepped_rain(arithmetic = ApproximateDivision()) == qʳ_ieee
+    end
+
+    @testset "divide" begin
+        for FT in (Float32, Float64), arithmetic in (IEEEArithmetic(), ApproximateDivision(), FastArithmetic())
+            x, y = FT(3), FT(7)
+            @test divide(arithmetic, x, y) isa FT
+            @test divide(arithmetic, 1, y) isa FT
+            @test divide(arithmetic, x, 2) isa FT
+            @test safe_divide(x, zero(FT), y, arithmetic) === y
+            @test safe_divide(x, y, zero(FT), arithmetic) === divide(arithmetic, x, y)
+        end
+
+        # IEEE arithmetic is `/` itself, and so is every arithmetic on a CPU: there the
+        # approximate form has no faster instruction to select.
+        xs = Float32[1, -1, 0, -0.0f0, 3, 1f-30, 1f30, 1f-42, Inf32, -Inf32, NaN32, floatmin(Float32), floatmax(Float32)]
+        for x in xs, y in xs
+            @test divide(IEEEArithmetic(), x, y) === x / y
+            @test divide(ApproximateDivision(), x, y) === x / y
+        end
+        @test divide(ApproximateDivision(), 1, 3f0) === 1 / 3f0
+        @test divide(ApproximateDivision(), 3f0, 7) === 3f0 / 7
+        @test divide(ApproximateDivision(), 1.0, 3.0) === 1.0 / 3.0
+    end
+
+    @testset "@withmath" begin
+        # Every division written in the expression becomes `divide`, and nothing else changes
+        expansion = @macroexpand @withmath p3.arithmetic f(a / b) + c * (d / (e / 2))^2
+        @test count("divide", string(expansion)) == 3 && !occursin("/", string(expansion))
+
+        for arithmetic in (IEEEArithmetic(), ApproximateDivision(), FastArithmetic())
+            x, y, z = 3f0, 7f0, 11f0
+            @test (@withmath arithmetic (x + y) / max(y, z)) === divide(arithmetic, x + y, max(y, z))
+            @test (@withmath arithmetic x * y / z / y) === divide(arithmetic, divide(arithmetic, x * y, z), y)
+            @test (@withmath arithmetic x + y) === x + y
+        end
+    end
+
+    @testset "P3 tendency kernel reads the stored specific quantities [$FT]" for FT in (Float32, Float64)
+        grid = RectilinearGrid(default_arch, FT; size = (2, 2, 4), extent = (100, 100, 100))
+        constants = ThermodynamicConstants(FT)
+        reference_state = ReferenceState(grid, constants; base_pressure = FT(101325), potential_temperature = FT(260))
+        for aerosol in (nothing, AerosolActivation(AerosolMode(FT)))
+            p3 = PredictedParticlePropertiesMicrophysics(FT; aerosol)
+            model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), thermodynamic_constants = constants,
+                                    microphysics = p3)
+            set!(model; θ = FT(260), qᵛ = FT(0.003), qᶜˡ = FT(0.0007), qʳ = FT(0.0003), nʳ = FT(3e4), qⁱ = FT(0.0011),
+                 nⁱ = FT(7e4), qᶠ = FT(0.0003), bᶠ = FT(7e-7), qʷⁱ = FT(0.00013), enforce_mass_conservation = false)
+            aerosol === nothing || set!(model; nᶜˡ = FT(3e8), enforce_mass_conservation = false)
+            μ = model.microphysical_fields
+            ρ_field = AtmosphereModels.total_density(model.dynamics)
+            velocities = model.velocities
+            # The fields `update_state!` stored are the quotients the kernel would form, bit for bit
+            @allowscalar for k in 1:4
+                ρ = ρ_field[1, 1, k]
+                computed = p3_grid_state_and_rime(ComputedSpecificQuantities(), 1, 1, k, grid, p3, μ, ρ, velocities)
+                stored = p3_grid_state_and_rime(StoredSpecificQuantities(), 1, 1, k, grid, p3, μ, ρ, velocities)
+                @test stored === computed
+                @test first(stored).qⁱ > 0
+            end
+        end
+        @test tendency_specific_quantities(IEEEArithmetic()) isa StoredSpecificQuantities
+        @test tendency_specific_quantities(ApproximateDivision()) isa ComputedSpecificQuantities
+        @test tendency_specific_quantities(FastArithmetic()) isa ComputedSpecificQuantities
     end
 end

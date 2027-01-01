@@ -92,13 +92,15 @@ end
 # The states at cell (i, j, k) that the activity gate of the tendency kernel reads
 # (`p3_processes_active`), and that `p3_grid_process_inputs` completes for the process rates.
 @inline function p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                      constants, ρ_field, velocities)
+                                      constants, ρ_field, velocities,
+                                      specific_quantities = ComputedSpecificQuantities())
     @inbounds begin
         ρ = ρ_field[i, j, k]
         qᵛᵉ = μ.qᵛ[i, j, k]
         surface_temperature = μ.surface_temperature[i, j, 1]
 
-        ℳ, rime_state = p3_grid_state_and_rime(i, j, k, grid, p3, μ, ρ, velocities)
+        # Before the rime projection: the gate reads nothing of the rime (`p3_grid_raw_state`)
+        ℳ = p3_grid_raw_state(specific_quantities, i, j, k, grid, p3, μ, ρ, velocities)
         q = AM.moisture_fractions(p3, ℳ, qᵛᵉ)
         𝒰₀ = AM.diagnose_thermodynamic_state(i, j, k, grid, formulation, dynamics, q)
         𝒰 = AM.maybe_adjust_thermodynamic_state(𝒰₀, p3, qᵛᵉ, constants)
@@ -106,11 +108,11 @@ end
         # Approximate the resolved diffusional-growth driver with hydrostatic adiabatic
         # expansion from the local vertical velocity. External vapor forcing is
         # intentionally neglected.
-        temperature_tendency = p3_adiabatic_temperature_tendency(ℳ, 𝒰, constants)
+        temperature_tendency = p3_adiabatic_temperature_tendency(ℳ, 𝒰, constants, p3.arithmetic)
         pressure_tendency = p3_adiabatic_pressure_tendency(ρ, ℳ, constants)
     end
 
-    return (; ρ, ℳ, rime_state, 𝒰, surface_temperature, temperature_tendency, pressure_tendency)
+    return (; ρ, ℳ, 𝒰, surface_temperature, temperature_tendency, pressure_tendency)
 end
 
 # Everything `compute_p3_process_rates` needs at cell (i, j, k), assembled exactly as the
@@ -120,22 +122,24 @@ end
     p3_grid_process_inputs(p3, p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
                                                     constants, ρ_field, velocities))
 
-# The grid kernels pass on the consistent rime state that `p3_grid_state_and_rime` built.
+# The rime of the state is projected here (`p3_consistent_state`), after the activity gate of the
+# tendency kernel, and the grid kernels pass the consistent rime state on.
 @inline function p3_grid_process_inputs(p3, states)
-    properties = p3_process_properties(p3, states.ρ, states.ℳ, states.rime_state)
-    return (; states.ρ, states.ℳ, states.𝒰, properties, states.surface_temperature,
+    ℳ, rime_state = p3_consistent_state(p3, states.ℳ)
+    properties = p3_process_properties(p3, states.ρ, ℳ, rime_state)
+    return (; states.ρ, ℳ, states.𝒰, properties, states.surface_temperature,
             states.temperature_tendency, states.pressure_tendency)
 end
 
 @kernel function _p3_add_tendencies_kernel!(G, stage, μ, formulation, dynamics, grid, constants, p3, ρ_field, velocities,
-                                            condensation_fields)
+                                            condensation_fields, temperature_field)
     i, j, k = @index(Global, NTuple)
 
     states = p3_grid_state_inputs(i, j, k, grid, p3, μ, formulation, dynamics,
-                                  constants, ρ_field, velocities)
+                                  constants, ρ_field, velocities, tendency_specific_quantities(p3.arithmetic))
 
     # Temperature and saturation humidities are evaluated once, for the gate and the rates.
-    saturation = p3_saturation_state(p3, states.𝒰, constants)
+    saturation = p3_saturation_state(p3, states.𝒰, constants, @inbounds temperature_field[i, j, k])
 
     # A deliberate branch rather than `ifelse`: cells P3 has no work in are skipped outright,
     # which is where most of the domain sits (see `p3_processes_active`). Clear air is
@@ -156,7 +160,8 @@ end
         unlimited_condensation = rates.condensation
         rates = patankar_limited_rates(rates, φ)
 
-        excess = stage_vapor_excess_tendency(p3.process_rates, inputs, stage, constants, rates, unlimited_condensation)
+        excess = stage_vapor_excess_tendency(p3.process_rates, inputs, stage, constants, rates,
+                                             unlimited_condensation, p3.arithmetic)
         result = p3_tendencies(p3, inputs.ρ, inputs.ℳ, inputs.properties, rates, excess)
 
         # Read `G` before the process tendencies land on it: each number is relaxed into the size
@@ -164,14 +169,14 @@ end
         relaxations = p3_number_relaxations(i, j, k, G, stage, p3, inputs.ρ, inputs.ℳ,
                                             inputs.properties, rates, result)
 
-        rime = p3_rime_limits(i, j, k, G, stage, result)
+        rime = p3_rime_limits(i, j, k, G, stage, result, p3.arithmetic)
 
         add_p3_tendencies!(G, i, j, k, grid, p3, result, relaxations, rime)
     end
 end
 
 @inline stage_vapor_excess_tendency(::ProcessRate{FT, DiagnosticVaporExcess}, inputs, stage, constants,
-                                    rates, unlimited_condensation) where FT = zero(inputs.ρ)
+                                    rates, unlimited_condensation, arithmetic = IEEEArithmetic()) where FT = zero(inputs.ρ)
 
 # The prognostic vapor excess follows the phase changes that the stage applies: the limited
 # `rates`, over the stage interval. As in `final_prognostic_vapor_excess_tendency`, they are
@@ -188,7 +193,8 @@ end
 # it is part of; `unlimited_condensation` is that rate before the limit. Liquid includes cloud,
 # rain and the coating on ice.
 @inline function stage_vapor_excess_tendency(parameters::ProcessRate{FT, PrognosticVaporExcess},
-                                             inputs, stage, constants, rates, unlimited_condensation) where FT
+                                             inputs, stage, constants, rates, unlimited_condensation,
+                                             arithmetic = IEEEArithmetic()) where FT
     (; ρ, 𝒰) = inputs
     q = 𝒰.moisture_mass_fractions
     known = AM.stage_interval_is_known(stage)
@@ -197,7 +203,7 @@ end
 
     alignment_rate = rates.prognostic_vapor_excess_adjustment
     cloud_water_adjustment = τ * alignment_rate
-    applied_alignment_rate = alignment_rate * safe_divide(rates.condensation, unlimited_condensation, one(ρ))
+    applied_alignment_rate = alignment_rate * safe_divide(rates.condensation, unlimited_condensation, one(ρ), arithmetic)
 
     Δqᵛ = Δt * (tendency_ρqᵛ(rates, one(ρ)) + applied_alignment_rate)
     Δqⁱ = Δt * tendency_ρqⁱ(rates, one(ρ))
@@ -211,8 +217,8 @@ end
     initial = qᵛ - qᵛ⁺ˡ
     forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, vaporization_latent_heat(constants, T), T,
                                             air_pressure(𝒰ᵃ, constants), inputs.temperature_tendency,
-                                            inputs.pressure_tendency, constants)
-    return ρ * ifelse(known, (final - initial) / Δt + forcing, rates.prognostic_vapor_excess_tendency)
+                                            inputs.pressure_tendency, constants, arithmetic)
+    return @withmath arithmetic ρ * ifelse(known, (final - initial) / Δt + forcing, rates.prognostic_vapor_excess_tendency)
 end
 
 #####
@@ -234,25 +240,37 @@ end
 # What the stage start and every other tendency leave of the cloud, the rain and the liquid
 # coating of ice, per unit mass, the vapor that the stage starts with above the current
 # fields, which the rates are evaluated at, and the vapor tendency accumulated so far.
-@inline function liquid_relaxation_stage(grid_stage::GridLiquidRelaxationStage, aerosol, ρ)
+@inline function liquid_relaxation_stage(grid_stage::GridLiquidRelaxationStage, aerosol, ρ, arithmetic = IEEEArithmetic())
     i, j, k = grid_stage.i, grid_stage.j, grid_stage.k
     G = grid_stage.tendencies
     stage = grid_stage.stage
     active = AM.stage_interval_is_known(stage)
     Δt = ifelse(active, stage.Δt, zero(stage.Δt))
-    qᶜˡ = AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) / ρ
-    nᶜˡ = p3_cloud_number_remainder(i, j, k, G, stage, aerosol) / ρ
-    qʳ = AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) / ρ
-    qʷⁱ = AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) / ρ
+    qᶜˡ = @withmath arithmetic AM.stage_remainder(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ)) / ρ
+    nᶜˡ = @withmath arithmetic p3_cloud_number_remainder(i, j, k, G, stage, aerosol) / ρ
+    qʳ = @withmath arithmetic AM.stage_remainder(i, j, k, G.ρqʳ, stage, Val(:ρqʳ)) / ρ
+    qʷⁱ = @withmath arithmetic AM.stage_remainder(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ)) / ρ
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
-    Δqᵛ = (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
-    Gᵛ = AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
+    Δqᵛ = @withmath arithmetic (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
+    Gᵛ = @withmath arithmetic AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
     unbounded = convert(typeof(Δt), Inf)
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
                                  ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded),
                                  ifelse(active, Gᵛ, zero(Gᵛ)),
                                  ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt)))
+end
+
+# The two entries of `liquid_relaxation_stage` that the activity gate reads: the vapor the stage
+# starts with above the current fields, per unit mass, and what is left of the stage. The gate asks
+# for these alone, so that the cells it skips do not form the other quotients of the stage.
+@inline function liquid_relaxation_stage_offset(grid_stage::GridLiquidRelaxationStage, ρ, arithmetic = IEEEArithmetic())
+    i, j, k = grid_stage.i, grid_stage.j, grid_stage.k
+    stage = grid_stage.stage
+    active = AM.stage_interval_is_known(stage)
+    @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
+    Δqᵛ = @withmath arithmetic (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
+    return ifelse(active, Δqᵛ, zero(Δqᵛ)), ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt))
 end
 
 @inline liquid_interval(s::GridLiquidRelaxationStage, fallback) =
@@ -344,12 +362,12 @@ end
 
 # If the product ρ Δt underflows, positive capacity accepts the entire rate.
 # With no capacity every frozen drop is in excess, even in that limit.
-@inline function freezing_number_excess(frozen_number, capacity, mass_interval)
+@inline function freezing_number_excess(frozen_number, capacity, mass_interval, arithmetic = IEEEArithmetic())
     vanishing = iszero(mass_interval)
     limit = ifelse(capacity > 0, frozen_number, zero(frozen_number))
     numerator = ifelse(vanishing, limit, capacity)
     denominator = ifelse(vanishing, one(mass_interval), mass_interval)
-    return max(0, frozen_number - numerator / denominator)
+    return @withmath arithmetic max(0, frozen_number - numerator / denominator)
 end
 
 @inline function p3_sink_fractions(i, j, k, G, stage, p3::P3, ρ, ℳ, properties, rates::P3ProcessRates)
@@ -380,7 +398,7 @@ end
 
     ice_loss = sublimation + rates.partial_melting + rates.complete_melting
 
-    # `ni_limit` is a relaxation, advanced implicitly with the number corrections.
+    # `ice_number_limit` is a relaxation, advanced implicitly with the number corrections.
     ice_number_loss_with_mass = rates.melting_number + rates.sublimation_number
     ice_number_loss = ice_number_loss_with_mass + rates.aggregation
 
@@ -427,7 +445,7 @@ end
 
     # Splinter production is linear in each riming rate, with a configurable cloud weight.
     cloud_rime = rates.cloud_riming * p3.process_rates.splintering_cloud_riming_scale
-    φˢᵖˡ = safe_divide(φᶜˡ * cloud_rime + φʳ * rates.rain_riming, cloud_rime + rates.rain_riming, one(ρ))
+    φˢᵖˡ = safe_divide(φᶜˡ * cloud_rime + φʳ * rates.rain_riming, cloud_rime + rates.rain_riming, one(ρ), p3.arithmetic)
 
     # Homogeneous freezing only hands ice as many frozen drops as fit after
     # the other limited gains and losses. Every frozen drop leaves its liquid donor.
@@ -438,7 +456,7 @@ end
     ordinary_number = ρnⁱ_left + Δt * ρ * (ordinary_gain - φᵃᵍᵍ * rates.aggregation)
     capacity = max(0, p3.process_rates.maximum_ice_number_density - ordinary_number)
     frozen_number = cn * rates.cloud_homogeneous_number + rn * rates.rain_homogeneous_number
-    excess = freezing_number_excess(frozen_number, capacity, ρ * Δt)
+    excess = freezing_number_excess(frozen_number, capacity, ρ * Δt, p3.arithmetic)
     excess = ifelse(known, excess, rates.homogeneous_number_excess)
 
     return P3SinkFractions(
@@ -502,12 +520,12 @@ Sources that draw on no prognostic, and the number relaxations, are unchanged.
         (rates.sublimation_number - rates.coating_evaporation_number) * in + coating_number,
         coating_number,
         rates.aggregation * φ.aggregation,
-        rates.ni_limit,
+        rates.ice_number_limit,
         rates.cloud_riming * c,
         rates.cloud_riming_number * cn,
         rates.rain_riming * r,
         rates.rain_riming_number * rn,
-        rates.rime_density_new,
+        rates.new_rime_density,
         rates.shedding * w,
         rates.shedding_number * w,
         rates.refreezing * w,
@@ -571,13 +589,13 @@ The tendency to add to the process tendency `Gᵖ` so that it removes no more th
 `c̃ = c⁰ + Δt Gᵒ`, what the state the coming stage starts from and every other tendency
 `Gᵒ` leave. Zero before the first time step, when the stage interval is not known.
 """
-@inline function nonnegative_tendency_limit(i, j, k, G, stage, name, Gᵖ)
+@inline function nonnegative_tendency_limit(i, j, k, G, stage, name, Gᵖ, arithmetic = IEEEArithmetic())
     known_interval = AM.stage_interval_is_known(stage)
     Δt = ifelse(known_interval, stage.Δt, one(stage.Δt))
     c⁰ = AM.stage_start_value(i, j, k, stage, name)
     Gᵒ = AM.accumulated_tendency(i, j, k, G, stage, name)
     c̃ = max(0, c⁰ + Δt * Gᵒ)
-    limited = max(Gᵖ, -c̃ / Δt)
+    limited = @withmath arithmetic max(Gᵖ,  -c̃ / Δt)
     return ifelse(known_interval, limited - Gᵖ, zero(Gᵖ))
 end
 
@@ -585,9 +603,9 @@ end
 # evaluated at, which can be smaller than that of the state the stage starts from, so the stage
 # can leave more rime than dry ice. The excess is removed from the rime mass, and the rime volume
 # loses the same fraction, so the rime density is kept.
-@inline function p3_rime_limits(i, j, k, G, stage, result)
-    mass = nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ)
-    volume = nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ)
+@inline function p3_rime_limits(i, j, k, G, stage, result, arithmetic = IEEEArithmetic())
+    mass = nonnegative_tendency_limit(i, j, k, G.ρqᶠ, stage, Val(:ρqᶠ), result.tendency_ρqᶠ, arithmetic)
+    volume = nonnegative_tendency_limit(i, j, k, G.ρbᶠ, stage, Val(:ρbᶠ), result.tendency_ρbᶠ, arithmetic)
 
     known = AM.stage_interval_is_known(stage)
     Δt_safe = ifelse(known, stage.Δt, one(stage.Δt))
@@ -608,13 +626,13 @@ end
     capped = known & (excess > 0)
     # `excess ≤ rime_left`, so the fraction is at most one; the floor keeps it and its derivative
     # finite where nothing is capped, rather than relying on the `ifelse` below.
-    removed_fraction = excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
+    removed_fraction = @withmath arithmetic excess / max(rime_left, sqrt(floatmin(typeof(rime_left))))
     # With no pristine ice at the opening (including an empty RK restart), the two
     # tendencies must agree at the bound. Avoid converting their difference to a
     # stage increment and back, which can round the corrected write above the ice.
     match_ice = capped & (ice₀ == rime₀) & (ice ≥ 0)
-    mass_cap = ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, excess / Δt_safe, zero(mass)))
-    volume_cap = ifelse(capped, -removed_fraction * volume_left / Δt_safe, zero(volume))
+    mass_cap = @withmath arithmetic ifelse(match_ice, Gⁱ - Gᶠ, mass - ifelse(capped, excess / Δt_safe, zero(mass)))
+    volume_cap = @withmath arithmetic ifelse(capped,  -removed_fraction * volume_left / Δt_safe, zero(volume))
 
     # Adding a rounded correction back to a much larger tendency can lose the target.
     # Separately held transport enters the budget above but must not be posted twice.
@@ -694,11 +712,11 @@ and the bounds, with `lower ≤ upper`, are those of the mass that they leave. W
 are zero, and the number decays to `c̃ τ / (τ + Δt)` over the stage. Zero (so that the explicit
 relaxation stands) before the first time step, when the stage interval is not known.
 """
-@inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage)
+@inline function bounded_number_relaxation(c̃, lower, upper, explicit, τ, stage, arithmetic = IEEEArithmetic())
     known = AM.stage_interval_is_known(stage)
     change = ifelse(known, clamp(c̃, lower, upper) - c̃, zero(c̃))
     duration = ifelse(known, τ + stage.Δt, one(τ))
-    return change / duration - ifelse(known, explicit, zero(explicit))
+    return @withmath arithmetic change / duration - ifelse(known, explicit, zero(explicit))
 end
 
 # What the stage start and every tendency leave of the field `name`, given the P3 process
@@ -719,11 +737,11 @@ end
     rain = bounded_number_relaxation(ρñʳ,
                                      rain_number_from_slope(ρq̃ʳ, parameters.minimum_rain_slope, parameters),
                                      rain_number_from_slope(ρq̃ʳ, parameters.maximum_rain_slope, parameters),
-                                     rain_explicit, τ, stage)
+                                     rain_explicit, τ, stage, p3.arithmetic)
 
     # Ice: the λ limiter bounds the number per unit of total ice mass (with the liquid coating
     # where it is tracked), and the number density is capped.
-    ice_explicit = ρ * (rates.ice_number_correction - rates.ni_limit)
+    ice_explicit = ρ * (rates.ice_number_correction - rates.ice_number_limit)
     ρq̃ⁱ = max(0, stage_remainder_with(i, j, k, G.ρqⁱ, stage, Val(:ρqⁱ), result.tendency_ρqⁱ))
     ρq̃ʷⁱ = max(0, stage_remainder_with(i, j, k, G.ρqʷⁱ, stage, Val(:ρqʷⁱ), result.tendency_ρqʷⁱ))
     ρq̃ⁱ = ρq̃ⁱ + ifelse(liquid_fraction_routing_active(parameters), ρq̃ʷⁱ, zero(ρ))
@@ -731,7 +749,7 @@ end
     ice_upper = min(maximum_ice_number(properties.nⁱ_maximum_per_mass, ρq̃ⁱ),
                     FT(parameters.maximum_ice_number_density))
     ice_lower = min(properties.nⁱ_minimum_per_mass * ρq̃ⁱ, ice_upper)
-    ice = bounded_number_relaxation(ρñⁱ, ice_lower, ice_upper, ice_explicit, τ, stage)
+    ice = bounded_number_relaxation(ρñⁱ, ice_lower, ice_upper, ice_explicit, τ, stage, p3.arithmetic)
 
     cloud = p3_cloud_number_relaxation(i, j, k, G, stage, p3, p3.aerosol, ρ, ℳ, properties, rates, result, τ)
 
@@ -760,11 +778,11 @@ end
     explicit = ρ * rates.cloud_number_correction
     ρq̃ᶜˡ = max(0, stage_remainder_with(i, j, k, G.ρqᶜˡ, stage, Val(:ρqᶜˡ), result.tendency_ρqᶜˡ))
     ρñᶜˡ = stage_remainder_with(i, j, k, G.ρnᶜˡ, stage, Val(:ρnᶜˡ), result.tendency_ρnᶜˡ - explicit)
-    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_per_unit_mass)) * ρ, p3.cloud.shape)
+    μᶜˡ = liu_daum_shape_parameter(max(ℳ.nᶜˡ, FT(p3.minimum_number_per_unit_mass)) * ρ, p3.cloud.shape, p3.arithmetic)
     minimum_slope, maximum_slope = cloud_slope_bounds(μᶜˡ, parameters)
-    lower = cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density)
-    upper = cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density)
-    return bounded_number_relaxation(ρñᶜˡ, lower, upper, explicit, τ, stage)
+    lower = cloud_number_from_slope(ρq̃ᶜˡ, minimum_slope, μᶜˡ, parameters.liquid_water_density, p3.arithmetic)
+    upper = cloud_number_from_slope(ρq̃ᶜˡ, maximum_slope, μᶜˡ, parameters.liquid_water_density, p3.arithmetic)
+    return bounded_number_relaxation(ρñᶜˡ, lower, upper, explicit, τ, stage, p3.arithmetic)
 end
 
 #####
@@ -850,7 +868,7 @@ end
 @inline function stage_vapor_excess_offset(i, j, k, G, stage, p3, states, saturation, constants)
     (; ρ, 𝒰) = states
     FT = typeof(ρ)
-    liquid_stage = liquid_relaxation_stage(GridLiquidRelaxationStage(i, j, k, G, stage), p3.aerosol, ρ)
+    Δqᵛ, Δtᶠ = liquid_relaxation_stage_offset(GridLiquidRelaxationStage(i, j, k, G, stage), ρ, p3.arithmetic)
     T = saturation.T
     qᵛ⁺ˡ = saturation.qᵛ⁺ˡ
     Rᵛ = FT(vapor_gas_constant(constants))
@@ -858,8 +876,8 @@ end
     ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
     P = air_pressure(𝒰, constants, T)
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, states.temperature_tendency,
-                                       states.pressure_tendency, constants)
-    return ξˡ * stage_vapor_offset(liquid_stage, FT) + liquid_stage.Δtᶠ * Aˡ
+                                       states.pressure_tendency, constants, p3.arithmetic)
+    return ξˡ * Δqᵛ + Δtᶠ * Aˡ
 end
 
 # Whether the state the coming stage starts from and the tendencies accumulated so far leave
@@ -929,6 +947,7 @@ AM.update_microphysical_column_auxiliaries!(p3::P3, model) =
 #####
 
 p3_kernel_architecture(::IEEEArithmetic, arch) = arch
+p3_kernel_architecture(::ApproximateDivision, arch) = arch
 p3_kernel_architecture(::FastArithmetic, arch) = fastmath_architecture(arch)
 
 fastmath_architecture(arch) = arch
@@ -963,7 +982,7 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             μ, model.formulation, model.dynamics, grid,
             model.thermodynamic_constants, p3, ρ_field,
             model.velocities,
-            subgrid_supersaturation_fields(p3.condensation, model))
+            subgrid_supersaturation_fields(p3.condensation, model), model.temperature)
 
     return nothing
 end
@@ -983,14 +1002,14 @@ end
     FT = typeof(ρ)
     nᶜˡ = grid_cloud_droplet_number(p3, p3.aerosol, μ, i, j, k, ρ)
     @inbounds begin
-        qᶜˡ = μ.ρqᶜˡ[i, j, k] / ρ
-        qʳ  = μ.ρqʳ[i, j, k] / ρ
-        nʳ  = μ.ρnʳ[i, j, k] / ρ
-        qⁱ  = μ.ρqⁱ[i, j, k] / ρ
-        nⁱ  = μ.ρnⁱ[i, j, k] / ρ
-        qᶠ  = μ.ρqᶠ[i, j, k] / ρ
-        bᶠ  = μ.ρbᶠ[i, j, k] / ρ
-        qʷⁱ = μ.ρqʷⁱ[i, j, k] / ρ
+        qᶜˡ = @withmath p3.arithmetic μ.ρqᶜˡ[i, j, k] / ρ
+        qʳ  = @withmath p3.arithmetic μ.ρqʳ[i, j, k] / ρ
+        nʳ  = @withmath p3.arithmetic μ.ρnʳ[i, j, k] / ρ
+        qⁱ  = @withmath p3.arithmetic μ.ρqⁱ[i, j, k] / ρ
+        nⁱ  = @withmath p3.arithmetic μ.ρnⁱ[i, j, k] / ρ
+        qᶠ  = @withmath p3.arithmetic μ.ρqᶠ[i, j, k] / ρ
+        bᶠ  = @withmath p3.arithmetic μ.ρbᶠ[i, j, k] / ρ
+        qʷⁱ = @withmath p3.arithmetic μ.ρqʷⁱ[i, j, k] / ρ
     end
     return P3MicrophysicalState(qᶜˡ, nᶜˡ, qʳ, nʳ, qⁱ, nⁱ, qᶠ, bᶠ, qʷⁱ, zero(FT), zero(FT), zero(FT))
 end

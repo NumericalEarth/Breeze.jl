@@ -14,7 +14,7 @@ using LazyArtifacts: LazyArtifacts
 The Predicted Particle Properties (P3) microphysics scheme. See the constructor
 [`PredictedParticlePropertiesMicrophysics()`](@ref) for usage and documentation.
 """
-struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NMC, AERO, WRS, SG, ARI}
+struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NMC, AERO, WRS, SG, CND, ARI}
     # Top-level thresholds
     minimum_mass_fraction :: FT
     minimum_number_per_unit_mass :: FT
@@ -34,7 +34,9 @@ struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NM
     warm_rain_scheme :: WRS
     # Condensation of cloud liquid: `GridMeanCondensation()` or `SubgridCondensation(statistics)`
     condensation :: SG
-    # Floating-point mode of the P3 tendency kernel: `IEEEArithmetic()` or `FastArithmetic()`
+    # Formulations of the switches that round-off can flip; see `P3Conditioning`
+    conditioning :: CND
+    # Arithmetic of the P3 tendency kernel: `IEEEArithmetic()`, `ApproximateDivision()` or `FastArithmetic()`
     arithmetic :: ARI
 end
 
@@ -43,16 +45,10 @@ end
 #####
 ##### The P3 tendency kernel inlines rate functions from a dozen files, so a fast-math mode
 ##### cannot be selected with `@fastmath` in source: the macro is lexical and would not
-##### reach the callees. Instead the mode chooses the device the kernel is compiled for
-##### (see `p3_kernel_architecture` in `p3_driver.jl`).
+##### reach the callees. Instead `FastArithmetic` chooses the device the kernel is compiled for
+##### (see `p3_kernel_architecture` in `p3_driver.jl`). `ApproximateDivision` (in `Breeze.Utils`)
+##### changes the divisions alone, which the rate functions write as `@withmath arithmetic x / y`.
 #####
-
-"""
-$(TYPEDEF)
-
-Compile the P3 tendency kernel with IEEE-compliant Float32 arithmetic (the default).
-"""
-struct IEEEArithmetic end
 
 """
 $(TYPEDEF)
@@ -62,7 +58,93 @@ approximate division, `pow`, `exp` and `log`, and flushes Float32 subnormals to 
 Other architectures are unaffected. Selected with `fastmath = true` in
 [`PredictedParticlePropertiesMicrophysics`](@ref).
 """
-struct FastArithmetic end
+struct FastArithmetic <: AbstractArithmetic end
+
+#####
+##### Conditioning of the switches
+#####
+##### A few switches of the tendency kernel change a rate by a finite amount where one unit of
+##### round-off, a subnormal that is flushed to zero, or a trace of condensate flips them. Each
+##### has an original form and an alternative that is continuous through the switch.
+#####
+
+"""
+$(TYPEDEF)
+
+In the implicit relaxation of the liquid vapor exchange (`implicit_liquid_vapor_rates`), every
+channel that acts (cloud, rain, droplet activation) slows the others by its whole relaxation
+coefficient: all share the decay `1 + Δt Σω`. The default without aerosol activation.
+
+A channel then slows the others by a finite amount as soon as it acts at all. Any cloud
+below `tiny_mass_evaporation_threshold` in subsaturated air, a subnormal one included, reduces
+the evaporation of rain by `(1 + Δt εʳ) / (1 + Δt (εʳ + 1/τ))`, and the condensation rate
+changes by `(1 + Δt Σε) / (1 + Δt (Σε + ωᵃ))` where the droplet number crosses the activated
+number. See [`ProportionalActivationSink`](@ref).
+"""
+struct UniformActivationSink end
+
+"""
+$(TYPEDEF)
+
+In the implicit relaxation of the liquid vapor exchange, a channel slows the others in
+proportion to the share of the vapor excess `x` that it can exchange. With `xᵢ` the excess that
+channel `i` relaxes (the vapor excess for rain and for cloud that grows or has enough water to
+saturate the air, the cloud left where it has less, the seed mass of the droplets still to
+activate for activation) and `sᵢ = clamp(xᵢ / x, 0, 1)`,
+
+    rᵢ = ωᵢ xᵢ / (1 + Δt (ωᵢ + Σⱼ≠ᵢ ωⱼ sⱼ)).
+
+Each rate is continuous where a channel starts to act (`xᵢ → 0`), no channel passes its own
+target (`Δt rᵢ ≤ xᵢ`), and together they do not carry the vapor past saturation
+(`Δt Σ rᵢ < x` where every `xᵢ ≤ x`). Where every channel sees the whole excess it is
+[`UniformActivationSink`](@ref).
+
+It is an approximation of the backward-Euler step of the coupled system. For cloud with the
+coefficient `ε` and activation that adds the seed mass `y` at the rate `ωᵃ`, `∂ₜy = -ωᵃ y` and
+`∂ₜx = -ε x - ωᵃ y`, that step takes the uptake of activation out of the excess that the cloud
+relaxes,
+
+    rᵃ = ωᵃ y / (1 + Δt ωᵃ),    rᶜˡ = ε (x - Δt rᵃ) / (1 + Δt ε),
+
+and the cloud rate here, `ε x / (1 + Δt (ε + ωᵃ y / x))`, agrees with it to first order in the
+share `y / x`. Activation itself is slowed by the whole coefficients of cloud that grows and of
+rain, as with [`UniformActivationSink`](@ref). Under constant forcing `A` of the excess, the excess
+settles at `A / Σε` whether or not a trace activates; with `UniformActivationSink` it settles at
+`(1 + Δt ωᵃ) A / Σε` as soon as anything activates.
+
+Where the stage leaves another cloud than the rate state holds, the cloud channel relaxes at
+the larger of their two coefficients wherever cloud grows, so that the coefficient does not
+change by a finite amount where activation starts (`stage_cloud_relaxes`).
+"""
+struct ProportionalActivationSink end
+
+"""
+$(TYPEDEF)
+
+How the kernel treats switches that round-off can flip. `activation_vapor_sink` is
+[`ProportionalActivationSink`](@ref), the default where the scheme activates aerosol, or
+[`UniformActivationSink`](@ref), the default where it does not.
+"""
+struct P3Conditioning{V}
+    activation_vapor_sink :: V
+end
+
+P3Conditioning(; aerosol = nothing, activation_vapor_sink = default_activation_vapor_sink(aerosol)) =
+    P3Conditioning(activation_vapor_sink)
+
+# Without activation the droplet number is prescribed, and the original form is kept
+default_activation_vapor_sink(::Nothing) = UniformActivationSink()
+default_activation_vapor_sink(aerosol) = ProportionalActivationSink()
+
+# With the default conditioning
+PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
+                                        process_rates, precipitation_boundary_condition,
+                                        negative_moisture_correction, aerosol, warm_rain_scheme, condensation,
+                                        arithmetic::AbstractArithmetic) =
+    PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
+                                            process_rates, precipitation_boundary_condition,
+                                            negative_moisture_correction, aerosol, warm_rain_scheme,
+                                            condensation, P3Conditioning(; aerosol), arithmetic)
 
 # With IEEE arithmetic
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -157,8 +239,17 @@ Optional fields are allocated and advected only when enabled.
   `nothing` (default) is an open surface: the diagnosed fall speed is retained at the
   bottom face, so all sedimenting species leave the domain. `ImpenetrableBoundaryCondition()`
   zeroes the fall speed there instead, so precipitation accumulates in the lowest cell.
+- `activation_vapor_sink`: How cloud, rain and droplet activation slow one another in the implicit
+  relaxation of the liquid vapor exchange. `ProportionalActivationSink()`, the default with aerosol
+  activation, is continuous where a channel starts to act, so that a trace of cloud, or a droplet
+  number at the activated number, does not change the other rates by a finite amount.
+  `UniformActivationSink()`, the default with prescribed droplet number, is the original form.
 - `fastmath`: Compile the P3 tendency kernel in fast-math mode (`false` by default); see
   "Fast-math tendency kernel" below.
+- `arithmetic`: Arithmetic of the P3 tendency kernel. `IEEEArithmetic()` (default) is IEEE-compliant;
+  `ApproximateDivision()` uses the GPU's approximate Float32 division and leaves every other
+  operation IEEE-compliant; see "Approximate division" below. `fastmath = true` selects
+  `FastArithmetic()`.
 - `negative_moisture_correction`: Repair of negative densities, applied at the top of
   `update_state!`. Defaults to `nothing`: P3's process tendencies are sign-preserving over
   each time-stepper stage, so with non-negative transport no repair is needed, and a repair
@@ -175,7 +266,8 @@ Optional fields are allocated and advected only when enabled.
 By default, cloud droplet concentration is prescribed by `cloud.number_concentration`.
 Pass `aerosol = AerosolActivation(AerosolMode())` to predict droplet number from
 aerosol activation. Set `prognostic=true` in [`AerosolActivation`](@ref) to also
-track depletion of the unactivated aerosol reservoir.
+track depletion of the unactivated aerosol reservoir, or `number_field=true` to prescribe
+an aerosol number that varies in space.
 
 # Condensation
 
@@ -202,6 +294,14 @@ The results are not roundoff-equivalent to the default: tendencies differ by up 
 their maxima in active cells, and the sink limiters, which compare a drained reservoir against
 `eps`, can respond differently where a rate exhausts a species. Only the P3 tendency kernel is
 affected; the other kernels, and CPU or non-CUDA architectures, keep IEEE arithmetic.
+
+# Approximate division
+
+`arithmetic = ApproximateDivision()` evaluates the Float32 divisions of the P3 tendency kernel
+with the GPU's approximate division, whose relative error is at most 1.4 × 10⁻⁷, and changes
+nothing else: `pow`, `exp`, `log` and `sqrt` stay IEEE-compliant, nothing is reassociated, and
+subnormals are kept. Division is where most of the fast-math speed-up comes from. The results
+are not bitwise those of the default. Float64 models and CPU architectures are unaffected.
 
 # Configuring the empirical warm-phase parameters
 
@@ -276,7 +376,9 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                                                  liquid_fraction = PrognosticLiquidFraction(),
                                                  warm_rain_scheme = KhairoutdinovKogan2000(),
                                                  condensation = GridMeanCondensation(),
-                                                 fastmath = false)
+                                                 activation_vapor_sink = default_activation_vapor_sink(aerosol),
+                                                 fastmath = false,
+                                                 arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
     condensation = validate_p3_condensation(condensation)
     if isnothing(process_rates)
         process_rates = ProcessRate(FT; thermodynamic_constants,
@@ -288,7 +390,8 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                               precipitation_boundary_condition,
                               negative_moisture_correction,
                               aerosol, cloud, rain, process_rates, warm_rain_scheme, condensation,
-                              arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
+                              conditioning = P3Conditioning(; activation_vapor_sink),
+                              arithmetic)
 end
 
 # Shorthand alias
@@ -299,6 +402,7 @@ Base.summary(::PredictedParticlePropertiesMicrophysics) = "PredictedParticleProp
 function Base.show(io::IO, p3::PredictedParticlePropertiesMicrophysics)
     print(io, summary(p3), '\n')
     p3.arithmetic isa FastArithmetic && print(io, "├── arithmetic: fast-math tendency kernel\n")
+    p3.arithmetic isa ApproximateDivision && print(io, "├── arithmetic: approximate division in the tendency kernel\n")
     print(io, "├── ρʷ: ", p3.process_rates.liquid_water_density, " kg/m³\n")
     print(io, "├── qmin: ", p3.minimum_mass_fraction, " kg/kg\n")
     print(io, "├── ice: ", summary(p3.ice), "\n")
