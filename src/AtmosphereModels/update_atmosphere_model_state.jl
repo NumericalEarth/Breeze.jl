@@ -40,10 +40,6 @@ end
 TimeSteppers.update_state!(model::AtmosphereModel, callbacks=[]; compute_tendencies=true) =
     update_atmosphere_state!(update_radiation!, model, callbacks; compute_tendencies)
 
-# `update_state!` after a step's first stage, which has already checked the radiation schedule
-update_state_between_radiation_solves!(model, callbacks=[]; compute_tendencies=true) =
-    update_atmosphere_state!(update_radiation_between_solves!, model, callbacks; compute_tendencies)
-
 function update_atmosphere_state!(update_radiation_fluxes!, model, callbacks; compute_tendencies)
     fix_negative_moisture!(model)  # fix negative moisture from advection
     compute_total_density!(model)  # diagnose total air density ρ = ρᵈ + Σρˣ (no-op unless compressible)

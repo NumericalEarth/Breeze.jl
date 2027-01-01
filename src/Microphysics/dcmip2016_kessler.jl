@@ -580,7 +580,7 @@ function AtmosphereModels.microphysics_model_update!(microphysics::DCMIP2016KM, 
 
     # The kernel mutated prognostic fields in the interior; refill halos and recompute
     # diagnostics and tendencies so the post-update state is consistent for the next step.
-    AtmosphereModels.update_state_between_radiation_solves!(model)
+    update_state!(model)
 
     return nothing
 end

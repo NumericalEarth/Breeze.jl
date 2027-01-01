@@ -395,7 +395,7 @@ function OceananigansTimeSteppers.time_step!(model::CompressibleAcousticModel, �
     acoustic_rk3_substep!(model, Δt, β₂, RoundToNearest(), callbacks)
 
     tick_stage!(model.clock, (β₂ - β₁) * Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
+    update_state!(model, callbacks)
     cache_transport_velocity!(model)
 
     # Stage 3: Uⁿ⁺¹ = Uⁿ + Δt R(U**). Every stage restarts from Uⁿ, so only this stage's
@@ -426,7 +426,7 @@ function complete_acoustic_time_step!(model, Δt, tⁿ⁺¹, callbacks)
     # always be skipped.
     deferred = defer_first_stage_tendencies(model.timestepper)
     skip_tendencies = deferred || skip_pre_microphysics_tendencies(model.microphysics, Δt, callbacks)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks; compute_tendencies = !skip_tendencies)
+    update_state!(model, callbacks; compute_tendencies = !skip_tendencies)
 
     # Apply the operator-split microphysics update exactly once per step, on the post-RK
     # state just refreshed by `update_state!`. A no-op for tendency-interface schemes.

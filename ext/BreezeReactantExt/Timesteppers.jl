@@ -10,7 +10,7 @@ using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 using Oceananigans.Utils: time_difference_in_seconds
 using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, compute_pressure_correction!, make_pressure_correction!,
                                compute_closure_tendencies!, microphysics_model_update!,
-                               update_state_between_radiation_solves!
+                               update_atmosphere_state!, approximate_radiation_update!
 using Breeze.Microphysics: Microphysics, DCMIP2016KesslerMicrophysics
 using Breeze.TimeSteppers: TimeSteppers, SSPRungeKutta3, AcousticRungeKutta3, MultirateInfinitesimalStep,
                            MultirateInfinitesimalStepTableau, MultirateStage, TwoRegisterStorage, CompressibleAcousticModel,
@@ -30,16 +30,20 @@ const ReactantSSPRungeKutta3Model = AtmosphereModel{<:Any, <:Any, <:ReactantStat
 function TimeSteppers.prepare_first_time_step!(model::ReactantSSPRungeKutta3Model, Δt)
     model.clock.last_Δt = Δt
     reconcile_state!(model)
-    update_state_between_radiation_solves!(model; compute_tendencies = isnothing(model.radiation))
+    update_state_without_radiation_solve!(model; compute_tendencies = isnothing(model.radiation))
     initialize_radiation!(model.radiation, model)
     return nothing
 end
+
+# `update_state!` without a scheduled radiation solve: `initialize_radiation!` solves explicitly
+update_state_without_radiation_solve!(model; compute_tendencies = true) =
+    update_atmosphere_state!(approximate_radiation_update!, model, []; compute_tendencies)
 
 initialize_radiation!(::Nothing, model) = nothing
 
 function initialize_radiation!(radiation, model)
     AtmosphereModels.solve_scheduled_radiation!(radiation, model)
-    AtmosphereModels.update_state_between_radiation_solves!(model)
+    update_state_without_radiation_solve!(model)
     return nothing
 end
 
@@ -303,13 +307,11 @@ end
 # the loop body is traced, so `radiation_update_due` sees the first-stage clock.
 update_radiation_after_stage!(::Nothing, model, stage) = nothing
 
-# Other radiation (NumericalEarth's `CoupledRadiation`, say) keeps the unrolled step's calls:
-# `update_radiation!` after the first stage and `update_radiation_between_solves!` after the others.
+# Other radiation (NumericalEarth's `CoupledRadiation`, say) updates after the first stage only:
+# the clock cannot tell `update_radiation!` the stage, and Reactant has no approximate updates.
 function update_radiation_after_stage!(radiation, model, stage)
     @trace track_numbers=false if stage == 1
         AtmosphereModels.update_radiation!(radiation, model)
-    else
-        AtmosphereModels.update_radiation_between_solves!(radiation, model)
     end
     return nothing
 end

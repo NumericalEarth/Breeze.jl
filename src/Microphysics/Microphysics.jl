@@ -27,6 +27,7 @@ export
     number_concentration,
     number_concentration_field
 
+using Oceananigans.TimeSteppers: update_state!
 using ..AtmosphereModels: AtmosphereModels, moisture_fractions, grid_moisture_fractions,
     materialize_microphysical_fields, update_microphysical_fields!,
     NothingMicrophysicalState, WarmRainState, thermodynamic_state_density,

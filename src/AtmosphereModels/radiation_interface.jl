@@ -30,9 +30,11 @@ operator-split update such as Kessler microphysics. Full radiation solves run
 With `schedule = IterationInterval(80)` and `Δt = 7.5` s, the fluxes are computed from the initial
 state and then every 600 s, in the steps that begin at iterations 80, 160, …
 
-Every other `update_state!` updates the fluxes between solves instead (see
-[`update_radiation_between_solves!`](@ref)). A checkpoint restored without the radiation cache
-solves at the next `update_state!` outside a step, or else at the next first stage.
+Every other `update_state!` updates the fluxes from the last solve instead (see
+[`approximate_radiation_update!`](@ref)). Every `update_state!` calls `update_radiation!`, so a
+radiation type that wraps a `RadiativeTransferModel` needs to extend only this function. A
+checkpoint restored without the radiation cache solves at the next `update_state!` outside a step,
+or else at the next first stage.
 
 Under Reactant the iteration is traced: `BreezeReactantExt` applies the scheduled update with a
 traced conditional, which requires a stateless schedule such as `IterationInterval`, and computes
@@ -55,7 +57,7 @@ function conditionally_update_radiation!(due::Bool, rtm, model)
     if due
         solve_scheduled_radiation!(rtm, model)
     else
-        update_radiation_between_solves!(rtm, model)
+        approximate_radiation_update!(rtm, model)
     end
     return nothing
 end
