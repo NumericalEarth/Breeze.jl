@@ -494,7 +494,7 @@ end
 # Paired: with q = ζ / ρ reconstructed, each value multiplies the mass flux of the other component in one equation and
 # of this one in the other, as in Oceananigans' `EnergyConservingUpwinding`
 @inline vertex_potential_vorticity(i, j, k, grid, u, v, ρ) =
-    ζ₃ᶠᶠᶜ(i, j, k, grid, u, v) / density_at_vertexᶠᶠᶜ(i, j, k, grid, ρ)
+    ζ₃ᶠᶠᶜ(i, j, k, grid, u, v) / vertex_densityᶠᶠᶜ(i, j, k, grid, ρ)
 
 @inline function potential_vorticityᶠᶜᶜ(i, j, k, grid, vi, u, v, ρv, ρ)
     V̂ = ℑxᶠᵃᵃ(i, j, k, grid, ℑyᵃᶜᵃ, Δx_qᶜᶠᶜ, ρv) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid)

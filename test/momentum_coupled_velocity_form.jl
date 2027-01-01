@@ -342,7 +342,6 @@ end
 end
 
 # The paired potential-vorticity flux does no work on the velocity `ρu / ρ̄`, whatever is reconstructed.
-# Broken: `PairedVorticity`, a comparison option that is not the default, does not yet satisfy it.
 @testset "paired vorticity does no work" begin
     grid = RectilinearGrid(CPU(); size = (16, 16, 2), x = (0, 1), y = (0, 1), z = (0, 1), halo = (9, 9, 3),
                            topology = (Periodic, Periodic, Bounded))
@@ -370,7 +369,7 @@ end
         size_of_work += abs(Wu) + abs(Wv)
     end
     @test size_of_work > 0
-    @test_broken abs(work) < 1e-12 * size_of_work
+    @test abs(work) < 1e-12 * size_of_work
 end
 
 # The vertical transport over terrain is the contravariant one
@@ -488,7 +487,9 @@ function terrain_model(N, h₀)
         w[i, 1, k] = ρw[i, 1, k] = terrain_w(xnode(i, 1, k, grid, Center(), Center(), Face()),
                                              znode(i, 1, k, grid, Center(), Center(), Face()))
     end
-    fill_halo_regions!((u, w, ρu, ρw))
+    fill_halo_regions!((u, w, ρu, ρw), Oceananigans.Models.boundary_condition_args(model)...)
+    # At unit density the diagnostic w must include the bottom value imposed on ρw.
+    parent(w) .= parent(ρw)
     Breeze.CompressibleEquations.compute_contravariant_velocity!(model)
     return model
 end
