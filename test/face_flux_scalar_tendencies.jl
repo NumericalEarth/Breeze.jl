@@ -5,8 +5,9 @@ using Breeze.AtmosphereModels: add_scalar_tendency!, compute_scalar_tendencies!,
                                tracer_density_to_specific!, tracer_specific_to_density!
 using Breeze.TimeSteppers: FaceFluxScalarTendencies, post_loop_scalar_tendency_kernel
 using Oceananigans
-using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Operators: Vᶜᶜᶜ
+using Oceananigans.TimeSteppers: time_discretization
 using Test
 
 function face_flux_test_grid(FT, kind; x=(0, 8000), z=(0, 6000))
@@ -20,8 +21,8 @@ end
 
 # One scalar with sharp edges at both of its bounds, where the limiter acts, and one without bounds
 function face_flux_test_model(FT, kind)
-    time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.5)
-    scalar_advection = (ρθ = WENO(FT; order=5), ρa = WENO(FT; order=5, bounds=(0, 1), time_discretization), ρb = WENO(FT; order=5))
+    vertical_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.02)
+    scalar_advection = (ρθ = WENO(FT; order=5), ρa = WENO(FT; order=5, bounds=(0, 1), time_discretization=vertical_discretization), ρb = WENO(FT; order=5))
     model = AtmosphereModel(face_flux_test_grid(FT, kind); dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()),
                             tracers = (:ρa, :ρb), momentum_advection = WENO(FT; order=5), scalar_advection,
                             timestepper = :MultirateInfinitesimalStep)
@@ -48,8 +49,10 @@ end
     mass(c) = sum(Float64.(Array(interior(Field(V * c)))))
     initial_mass = map(mass, model.tracers)
 
-    # The vertical Courant number passes the explicit limit, so the split is active
+    # The vertical Courant number passes the explicit limit, so that the split is active
     foreach(_ -> time_step!(model, 20), 1:3)
+    @test minimum(KernelFunctionOperation{Center, Center, Face}(explicit_velocity_scaleᶜᶜᶠ, model.grid, model.advection.ρa,
+                                                               time_discretization(model.advection.ρa), model.velocities.w)) < 1
 
     for name in (:ρa, :ρb)
         @test mass(model.tracers[name]) ≈ initial_mass[name] rtol = 100 * eps(FT)
