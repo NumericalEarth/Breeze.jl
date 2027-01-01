@@ -12,8 +12,10 @@ using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateColumnLaunches,
                                     added_mass_slope_threshold
 using Breeze.TerrainFollowingDiscretization: SlopeOutsideInterpolation, SlopeInsideInterpolation
 using Breeze.Thermodynamics: dry_air_gas_constant
+using Breeze.Utils: launch_with_register_cap!
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans.Architectures: device
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: topology
 using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Δzᶜᶜᶠ
@@ -315,6 +317,10 @@ end
 @testset "Column launches, and the fallback of FusedHorizontalMomentumUpdate" begin
     @test ThreeSweepColumn().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = nothing)
     @test FusedHorizontalMomentumUpdate().launch == ColumnLaunch(workgroup = (128, 1), maximum_registers = 80)
+    if default_arch isa GPU # the register cap comes from BreezeCUDAExt
+        cap = which(launch_with_register_cap!, Tuple{typeof(device(default_arch)), Any, Int, Tuple})
+        @test parentmodule(cap) !== parentmodule(launch_with_register_cap!)
+    end
     @test_throws ArgumentError ThreeSweepColumn(workgroup = 16)
     @test_throws ArgumentError FusedHorizontalMomentumUpdate(workgroup = (128, 1, 1))
     @test_throws ArgumentError FusedHorizontalMomentumUpdate(maximum_registers = 64.0)

@@ -424,7 +424,6 @@ surfaces. The `terrain_discretization` keyword selects how the dynamics use
 those surfaces for pressure forces and mass transport. The default is
 [`SlopeOutsideInterpolation`](@ref). To change where the pressure gradient
 applies the slope, use `CompressibleDynamics(; terrain_discretization=SlopeInsideInterpolation())`.
-The older keyword `slope_stencil` remains an alias. Supply only one keyword.
 
 ## Discrete operators
 

@@ -32,7 +32,7 @@ const AdjointPressureFluxMetrics = TerrainMetrics{<:Any, <:Any, <:Any, <:Any, <:
 const AdjointPressureFluxDynamics =
     CompressibleDynamics{<:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:AdjointPressureFluxMetrics}
 
-@inline terrain_workspace(d) = d.terrain_metrics.pressure_gradient_stencil.workspace
+@inline terrain_workspace(d) = d.terrain_metrics.terrain_discretization.workspace
 prepare_terrain_metrics(metrics, dynamics, grid, gravity) = metrics
 
 function prepare_terrain_metrics(m::AdjointPressureFluxMetrics, dynamics, grid, gravity)
@@ -743,7 +743,7 @@ end
 # slow tendency, and keeps it in the stage's force storage, which is free until the first substep.
 # (`FusedHorizontalMomentumUpdate` then stores its stage tendency there. The storage of the substep's
 # force is not free: that update keeps its damping coefficient there as long as the linearization lasts.)
-function pressure_gradient_stencil(d::AdjointPressureFluxDynamics)
+function terrain_discretization(d::AdjointPressureFluxDynamics)
     cache = terrain_workspace(d).cache
     return isnothing(cache) ? AdjointPressureFlux() : AdjointPressureFlux(cache.stage)
 end
@@ -756,7 +756,7 @@ end
 
 function impose_ground_constraint_on_force_remainder!(d::AdjointPressureFluxDynamics, step_start, substepper, model)
     grid = model.grid
-    F = pressure_gradient_stencil(d).workspace
+    F = terrain_discretization(d).workspace
     Rx = StageEntryForceRemainder(Val(:x), substepper, model, step_start)
     Ry = StageEntryForceRemainder(Val(:y), substepper, model, step_start)
     Rz = StageEntryForceRemainder(Val(:z), substepper, model, step_start)

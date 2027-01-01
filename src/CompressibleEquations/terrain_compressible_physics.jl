@@ -355,7 +355,7 @@ fill_residual_halos!(residual::NamedTuple, model::TerrainCompressibleModel) = fo
 @inline function ∇ˣp′(i, j, k, grid,
                                                 dynamics::TerrainCompressibleDynamics,
                                                 ρθ′, Cᴸ)
-    stencil = dynamics.terrain_metrics.pressure_gradient_stencil
+    stencil = dynamics.terrain_metrics.terrain_discretization
     return terrain_x_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                   stencil, ρθ′, Cᴸ)
 end
@@ -363,7 +363,7 @@ end
 @inline function ∇ʸp′(i, j, k, grid,
                                                 dynamics::TerrainCompressibleDynamics,
                                                 ρθ′, Cᴸ)
-    stencil = dynamics.terrain_metrics.pressure_gradient_stencil
+    stencil = dynamics.terrain_metrics.terrain_discretization
     return terrain_y_linearized_pressure_gradient(i, j, k, grid, dynamics,
                                                   stencil, ρθ′, Cᴸ)
 end
@@ -688,7 +688,7 @@ end
 @inline reference_density_field(ref::ExnerReferenceState) = ref.density
 
 @inline function AtmosphereModels.x_pressure_gradient(i, j, k, grid, d::TerrainCompressibleDynamics)
-    stencil = d.terrain_metrics.pressure_gradient_stencil
+    stencil = d.terrain_metrics.terrain_discretization
     return terrain_x_pressure_gradient(i, j, k, grid, d, stencil, reference_pressure_field(d.reference_state))
 end
 
@@ -741,7 +741,7 @@ end
 ##### Y-direction pressure gradient
 
 @inline function AtmosphereModels.y_pressure_gradient(i, j, k, grid, d::TerrainCompressibleDynamics)
-    stencil = d.terrain_metrics.pressure_gradient_stencil
+    stencil = d.terrain_metrics.terrain_discretization
     return terrain_y_pressure_gradient(i, j, k, grid, d, stencil, reference_pressure_field(d.reference_state))
 end
 
@@ -800,7 +800,7 @@ end
 @inline remainder_x_gradient(i, j, k, grid, stencil, args...) = terrain_x_gradient(i, j, k, grid, stencil, args...)
 @inline remainder_y_gradient(i, j, k, grid, stencil, args...) = terrain_y_gradient(i, j, k, grid, stencil, args...)
 
-pressure_gradient_stencil(dynamics::TerrainCompressibleDynamics) = dynamics.terrain_metrics.pressure_gradient_stencil
+terrain_discretization(dynamics::TerrainCompressibleDynamics) = dynamics.terrain_metrics.terrain_discretization
 
 @inline remainder_location(::SEFR{Val{:x}}) = (Face(), Center(), Center())
 @inline remainder_location(::SEFR{Val{:y}}) = (Center(), Face(), Center())

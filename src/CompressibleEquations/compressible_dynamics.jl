@@ -101,7 +101,6 @@ Keyword Arguments
   `Breeze.CompressibleEquations.AdjointPressureFlux()` also couples the mass flux through the coordinate surfaces
   and ground boundary condition to the pressure force. Materialize terrain before constructing
   the model. This option has no effect on height-coordinate grids.
-- `slope_stencil`: Backward-compatible alias for `terrain_discretization`. Specify only one.
 - `terrain_metrics`: Supply pre-built [`TerrainMetrics`](@ref) to bypass automatic construction
   from the grid and `terrain_discretization`.
 - `reference_state`: Whether to carry the single hydrostatic reference state used for the
@@ -130,8 +129,7 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
                               reference_potential_temperature = nothing,
                               reference_temperature = nothing,
                               reference_vapor_mass_fraction = nothing,
-                              terrain_discretization = nothing,
-                              slope_stencil = nothing,
+                              terrain_discretization = SlopeOutsideInterpolation(),
                               terrain_metrics = nothing,
                               reference_state = :auto,
                               temperature_tolerance = nothing,
@@ -184,13 +182,8 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
         explicit_profile ? profile_spec : AutoReference()
     end
 
-    if !isnothing(terrain_discretization) && !isnothing(slope_stencil)
-        throw(ArgumentError("Specify only one of `terrain_discretization` and its alias `slope_stencil`."))
-    end
-
     # Retain pre-built metrics or store the choice until the grid is known.
-    terrain_metrics_spec = something(terrain_metrics, terrain_discretization, slope_stencil,
-                                     SlopeOutsideInterpolation())
+    terrain_metrics_spec = something(terrain_metrics, terrain_discretization)
     return CompressibleDynamics(time_discretization, nothing, nothing, nothing, pˢᵗ, p₀, ref_spec,
                                 terrain_metrics_spec,
                                 nothing, nothing, nothing)

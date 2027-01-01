@@ -151,18 +151,11 @@ using Test
         model_default = AtmosphereModel(grid;
             dynamics=CompressibleDynamics(ExplicitTimeStepping()))
         @test model_default.dynamics.terrain_metrics isa TerrainMetrics
-        @test model_default.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeOutsideInterpolation
-
-        # Both keyword spellings select the same terrain operators.
-        inside = SlopeInsideInterpolation()
-        @test CompressibleDynamics(; terrain_discretization=inside).terrain_metrics === inside
-        @test CompressibleDynamics(; slope_stencil=inside).terrain_metrics === inside
-        @test_throws ArgumentError CompressibleDynamics(; terrain_discretization=inside,
-                                                        slope_stencil=SlopeOutsideInterpolation())
+        @test model_default.dynamics.terrain_metrics.terrain_discretization isa SlopeOutsideInterpolation
 
         model_inside = AtmosphereModel(grid;
-            dynamics=CompressibleDynamics(ExplicitTimeStepping(); slope_stencil = SlopeInsideInterpolation()))
-        @test model_inside.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeInsideInterpolation
+            dynamics=CompressibleDynamics(ExplicitTimeStepping(); terrain_discretization = SlopeInsideInterpolation()))
+        @test model_inside.dynamics.terrain_metrics.terrain_discretization isa SlopeInsideInterpolation
 
         # Escape hatch: pass a pre-built TerrainMetrics; it should pass through verbatim
         pre_built = build_terrain_metrics(grid, SlopeInsideInterpolation())
@@ -324,7 +317,7 @@ using Test
                                    topology=(Periodic, Flat, Bounded))
             materialize_terrain!(grid, h)
             dynamics = CompressibleDynamics(ExplicitTimeStepping();
-                                            slope_stencil = stencil,
+                                            terrain_discretization = stencil,
                                             reference_state = nothing)
             model = AtmosphereModel(grid; dynamics)
 
@@ -364,7 +357,7 @@ using Test
             h(x) = 200 * exp(-x^2 / 2000^2)
             materialize_terrain!(grid, h)
             dynamics = CompressibleDynamics(ExplicitTimeStepping();
-                                            slope_stencil = SlopeInsideInterpolation(),
+                                            terrain_discretization = SlopeInsideInterpolation(),
                                             reference_state = nothing)
             model = AtmosphereModel(grid; dynamics)
 
@@ -811,7 +804,7 @@ end
     update_state!(m)
     # Check the cached transpose against the geometric reconstruction on every
     # face, including the one-sided rows at the ground and the lid.
-    geometry = d.terrain_metrics.pressure_gradient_stencil.workspace.geometry
+    geometry = d.terrain_metrics.terrain_discretization.workspace.geometry
     for k in 1:nz, j in 1:ny, i in 1:nx
         expected = geometric_mass_flux(i, j, k, grid, m.momentum.ρu, m.momentum.ρv)
         actual = adjoint_mass_flux(i, j, k, grid, m.momentum.ρu, m.momentum.ρv, geometry)

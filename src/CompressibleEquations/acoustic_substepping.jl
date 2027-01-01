@@ -1954,7 +1954,7 @@ horizontal_substep_form(timestepper) = ForwardBackwardSubsteps()
 # operator. Differencing from the step-start state Uⁿ cancels the hydrostatic parts exactly.
 struct StageEntryForceRemainder{D, S, P, R, RD, MN, Q, TC}
     direction :: D
-    pressure_gradient_stencil :: S           # of the horizontal gradients; `nothing` in height coordinates
+    terrain_discretization :: S              # of the horizontal gradients; `nothing` in height coordinates
     pressure_remainder :: P                  # Cᴸ [(ρθ − ρθⁿ) − Wⁿ] − (p − pⁿ); see `compute_pressure_remainder!`
     total_density :: R                       # ρ
     dry_density :: RD                        # ρᵈ
@@ -1966,7 +1966,7 @@ end
 const SEFR = StageEntryForceRemainder
 
 Adapt.adapt_structure(to, r::SEFR) =
-    StageEntryForceRemainder(r.direction, adapt(to, r.pressure_gradient_stencil),
+    StageEntryForceRemainder(r.direction, adapt(to, r.terrain_discretization),
                              adapt(to, r.pressure_remainder),
                              adapt(to, r.total_density), adapt(to, r.dry_density),
                              adapt(to, r.step_start_total_moisture_density),
@@ -2153,7 +2153,7 @@ function StageEntryForceRemainder(direction, substepper::AcousticSubstepper, mod
     dynamics = model.dynamics
 
     return StageEntryForceRemainder(direction,
-                                    pressure_gradient_stencil(dynamics),
+                                    terrain_discretization(dynamics),
                                     step_start.pressure_remainder,
                                     dynamics.total_density,
                                     dynamics.dry_density,
@@ -2175,24 +2175,24 @@ end
 end
 
 # The horizontal gradients are those of the loop's own stage-entry pressure gradient: over terrain,
-# the constant-height gradient of the model's `pressure_gradient_stencil` (see
+# the constant-height gradient of the model's `terrain_discretization` (see
 # terrain_compressible_physics.jl), whose metric terms the remainder then carries. The vertical
 # component is the remainder of the Cartesian vertical force in either coordinate.
-pressure_gradient_stencil(dynamics) = nothing
+terrain_discretization(dynamics) = nothing
 
 @inline remainder_x_gradient(i, j, k, grid, ::Nothing, args...) = ∂xᶠᶜᶜ(i, j, k, grid, args...)
 @inline remainder_y_gradient(i, j, k, grid, ::Nothing, args...) = ∂yᶜᶠᶜ(i, j, k, grid, args...)
 
-@inline stage_entry_force_remainder(i, j, k, grid, r::SEFR) = stage_entry_force_remainder(i, j, k, grid, r.pressure_gradient_stencil, r)
+@inline stage_entry_force_remainder(i, j, k, grid, r::SEFR) = stage_entry_force_remainder(i, j, k, grid, r.terrain_discretization, r)
 @inline stage_entry_force_remainder(i, j, k, grid, ::Nothing, r::SEFR) = force_remainder(i, j, k, grid, r)
 
 # The remainder is a mixture force like the pressure gradient and gravity it is the remainder of,
 # so it lands on the dry-air momentum with the face dry-air mass fraction qᵈ = ρᵈ/ρ, as they do
 # (`dynamics_mass_fraction*`).
 @inline force_remainder(i, j, k, grid, r::SEFR{Val{:x}}) =
-    @inbounds r.dry_mass_fraction.x[i, j, k] * remainder_x_gradient(i, j, k, grid, r.pressure_gradient_stencil, linearized_pressure_remainder, r)
+    @inbounds r.dry_mass_fraction.x[i, j, k] * remainder_x_gradient(i, j, k, grid, r.terrain_discretization, linearized_pressure_remainder, r)
 @inline force_remainder(i, j, k, grid, r::SEFR{Val{:y}}) =
-    @inbounds r.dry_mass_fraction.y[i, j, k] * remainder_y_gradient(i, j, k, grid, r.pressure_gradient_stencil, linearized_pressure_remainder, r)
+    @inbounds r.dry_mass_fraction.y[i, j, k] * remainder_y_gradient(i, j, k, grid, r.terrain_discretization, linearized_pressure_remainder, r)
 
 # The bottom and top faces carry no vertical momentum tendency (see `_build_vertical_rhs!`).
 @inline function force_remainder(i, j, k, grid, r::SEFR{Val{:z}})

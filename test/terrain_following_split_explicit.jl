@@ -382,7 +382,7 @@ const six_substeps_cfl = 0.005
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=0.5,
                                                                         sponge=UpperSponge(damping_rate=0.1,
                                                                                            depth=Lz/3));
-                                        slope_stencil = SlopeInsideInterpolation(),
+                                        terrain_discretization = SlopeInsideInterpolation(),
                                         reference_potential_temperature=θ_of_z,
                                         base_pressure=p₀,
                                         standard_pressure=pˢᵗ)
@@ -456,7 +456,7 @@ const six_substeps_cfl = 0.005
         damping = ThermalDivergenceDamping(coefficient=0.05, damp_vertical=true)
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=4,
                                                                         damping=damping);
-                                        slope_stencil = SlopeInsideInterpolation(),
+                                        terrain_discretization = SlopeInsideInterpolation(),
                                         reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model,
@@ -492,7 +492,7 @@ const six_substeps_cfl = 0.005
         materialize_terrain!(grid, x -> 100 * exp(-x^2 / 2000^2))
 
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
-                                        slope_stencil = SlopeInsideInterpolation(),
+                                        terrain_discretization = SlopeInsideInterpolation(),
                                         reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model,
@@ -501,7 +501,7 @@ const six_substeps_cfl = 0.005
              u=(x, z) -> 0.1 * sin(2π * x / Lx),
              w=0)
 
-        @test model.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeInsideInterpolation
+        @test model.dynamics.terrain_metrics.terrain_discretization isa SlopeInsideInterpolation
         time_step!(model, 0.01)
         @test model.clock.iteration == 1
         @test isfinite(maximum(abs, interior(model.momentum.ρu)))
@@ -521,7 +521,7 @@ const six_substeps_cfl = 0.005
         materialize_terrain!(grid, x -> 300 * exp(-x^2 / 2000^2))
 
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                        slope_stencil = SlopeOutsideInterpolation(),
+                                        terrain_discretization = SlopeOutsideInterpolation(),
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
         d = model.dynamics
