@@ -37,7 +37,7 @@ using Oceananigans.Architectures: on_architecture, ReactantState, child_architec
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, fill_halo_regions!
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: Field, CenterField, XFaceField, YFaceField, ZFaceField, OneField, ZeroField
-using Oceananigans.Grids: AbstractGrid, AbstractUnderlyingGrid, Bounded, BoundarySide, Center, Face, Flat, TwoSided, inactive_cell, topology
+using Oceananigans.Grids: AbstractGrid, BoundarySide, Center, Face, Flat, TwoSided, inactive_cell, topology
 
 using Oceananigans.Operators:
     # Face-centered difference operators with area metrics
@@ -216,48 +216,6 @@ end
           δxᶜᵃᵃ(i, j, k, grid, Ax_qᶠᶜᶠ, 𝒯_wx, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy)
         + δyᵃᶜᵃ(i, j, k, grid, Ay_qᶜᶠᶠ, 𝒯_wy, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy)
         + δzᵃᵃᶠ(i, j, k, grid, Az_qᶜᶜᶜ, 𝒯_wz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
-end
-
-# Vertically implicit vertical diffusivities on a vertically bounded grid: the flux divergences without the terms that
-# are identically zero (only the bottom and top faces carry an explicit flux)
-const VerticallyImplicitVerticalDiffusivity = AbstractScalarDiffusivity{<:VerticallyImplicitTimeDiscretization, <:VerticalFormulation}
-
-# Non-immersed grids bounded in z (an immersed grid keeps the generic operators and their conditional fluxes).
-const VerticallyBoundedUnderlyingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Bounded}
-
-# The levels whose cell has a bottom or top face with an explicit vertical flux. The methods below branch on it rather
-# than select with `ifelse`, which would load and compute the vertical flux in every cell.
-@inline explicit_vertical_flux_level(k, grid) = (k == 1) | (k == size(grid, 3))
-
-@inline function AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
-                                          closure::VerticallyImplicitVerticalDiffusivity,
-                                          closure_fields, clock, model_fields, buoyancy)
-    explicit_vertical_flux_level(k, grid) || return zero(grid)
-    disc = time_discretization(closure)
-    return V⁻¹ᶠᶜᶜ(i, j, k, grid) *
-           (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶠᶜᶠ, 𝒯_uz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
-end
-
-@inline function AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
-                                          closure::VerticallyImplicitVerticalDiffusivity,
-                                          closure_fields, clock, model_fields, buoyancy)
-    explicit_vertical_flux_level(k, grid) || return zero(grid)
-    disc = time_discretization(closure)
-    return V⁻¹ᶜᶠᶜ(i, j, k, grid) *
-           (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶜᶠᶠ, 𝒯_vz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
-end
-
-@inline AtmosphereModels.∂ⱼ_𝒯₃ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
-                                 closure::VerticallyImplicitVerticalDiffusivity,
-                                 closure_fields, clock, model_fields, buoyancy) = zero(grid)
-
-@inline function AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
-                                           closure::VerticallyImplicitVerticalDiffusivity,
-                                           closure_fields, id, c, clock, model_fields, buoyancy)
-    explicit_vertical_flux_level(k, grid) || return zero(grid)
-    disc = time_discretization(closure)
-    return V⁻¹ᶜᶜᶜ(i, j, k, grid) *
-           (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶜᶜᶠ, Jᶜz, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
 end
 
 # The floating-point type of the grid's numbers inside a kernel. A grid whose eltype is a traced number type (a

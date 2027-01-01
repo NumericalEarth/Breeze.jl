@@ -612,6 +612,23 @@ end
         @test all(map(≈, skipped, evaluated))
     end
 
+    # A column has Flat horizontal directions; here every flux divergence acts in three dimensions
+    @testset "skipping them in three dimensions, $name" for (name, Closure) in pairs((; TKEBasedTurbulenceClosure, SimplifiedHigherOrderClosure))
+        box = RectilinearGrid(default_arch, FT; size = (4, 4, 8), halo = (3, 3, 3), x = (0, 400), y = (0, 400), z = (0, 400),
+                              topology = (Periodic, Periodic, Bounded))
+        skipped, evaluated = map((true, false)) do skip_interior_divergence
+            model = AtmosphereModel(box; closure = Closure(FT; skip_interior_divergence))
+            set!(model; θ = (x, y, z) -> 300 + z / 100 + sin(2π * x / 400) / 10, qᵗ = (x, y, z) -> 1e-2 * (1 - z / 800),
+                 u = (x, y, z) -> z / 100, v = (x, y, z) -> cos(2π * y / 400))
+            set_tke!(model, FT(0.5))
+            time_step!(model, 1)
+            time_step!(model, 1)
+            return map(field -> Array(interior(field)), Oceananigans.prognostic_fields(model))
+        end
+        @test all(field -> all(isfinite, field), evaluated)
+        @test all(map(==, skipped, evaluated)) # the divergences are exact zeros
+    end
+
     @testset "dissipation decays TKE at the analytic rate" begin
         # No TKE diffusion, no wind, no stratification: each cell decays as ∂ₜe = -ℂᴰ e^{3/2}/ℓ
         # with ℓ = ℂˢ z, i.e. e(t) = (e₀^{-1/2} + ℂᴰ t / 2ℓ)^{-2}
