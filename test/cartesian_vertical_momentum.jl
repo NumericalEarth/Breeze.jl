@@ -79,14 +79,19 @@ function substep_model(FT, grid; pairing, vertical_update = SeparateColumnLaunch
     vᵢ(x, y, z) = 5 + cos(2π * x / Lx)
     wᵢ(x, y, z) = 2 * sin(π * z / Lz) * cos(2π * x / Lx)
     ρ = model.dynamics.reference_state.density
+    θ, u, v, w = map(f -> on_slice(f, grid), (θᵢ, uᵢ, vᵢ, wᵢ))
     if moist
-        set!(model; ρ, θ = θᵢ, u = uᵢ, v = vᵢ, w = wᵢ, qᵗ = (x, y, z) -> 0.02 * exp(-z / 2000))
+        set!(model; ρ, θ, u, v, w, qᵗ = on_slice((x, y, z) -> 0.02 * exp(-z / 2000), grid))
     else
-        set!(model; ρ, θ = θᵢ, u = uᵢ, v = vᵢ, w = wᵢ)
+        set!(model; ρ, θ, u, v, w)
     end
 
     return model
 end
+
+# A function of (x, y, z) on a slice, at the origin of the flat direction
+on_slice(f, grid) = topology(grid, 1) === Flat ? (y, z) -> f(0, y, z) :
+                    topology(grid, 2) === Flat ? (x, z) -> f(x, 0, z) : f
 
 prognostic_state(model) = (ρᵈ = model.dynamics.dry_density,
                            ρθ = thermodynamic_density(model.formulation),
@@ -237,6 +242,9 @@ function column_update_grid(FT, sides, formulation)
     if TY === Flat
         grid = RectilinearGrid(default_arch, FT; size = (Nx, Nz), halo = (5, 5), x = (-5000, 5000), z, topology = (TX, Flat, Bounded))
         materialize_terrain!(grid, x -> bump(x, 0))
+    elseif TX === Flat
+        grid = RectilinearGrid(default_arch, FT; size = (Ny, Nz), halo = (5, 5), y = (-5000, 5000), z, topology = (Flat, TY, Bounded))
+        materialize_terrain!(grid, y -> bump(0, y))
     else
         grid = RectilinearGrid(default_arch, FT; size = (Nx, Ny, Nz), halo = (5, 5, 5), x = (-5000, 5000), y = (-5000, 5000), z,
                                topology = (TX, TY, Bounded))
@@ -252,7 +260,13 @@ column_update_cases = [(FT, sides, formulation, damped, timestepper)
                         sides in ((Periodic, Periodic), (Bounded, Bounded)), FT in (Float64, Float32)][:]
 column_update_cases = exhaustive_tests() ? column_update_cases : column_update_cases[gpu_or_cpu([11], [1, 4, 6, 11])]
 
-@testset "AdjointPressureFlux: column and point updates of the momentum agree [$FT, $(nameof(sides[1])), $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
+# Slices, where one direction has no edges
+slice_cases = [(Float64, sides, formulation, true, :AcousticRungeKutta3)
+               for sides in ((Flat, Periodic), (Periodic, Flat)),
+                   formulation in (LinearDecay(), TwoLevelDecay(large_scale_height = 2500, small_scale_height = 800))][:]
+column_update_cases = [column_update_cases; exhaustive_tests() ? slice_cases : slice_cases[gpu_or_cpu([1], 1:4)]]
+
+@testset "AdjointPressureFlux: column and point updates of the momentum agree [$FT, $(join(nameof.(sides), ", ")), $(nameof(typeof(formulation))), damped = $damped, $timestepper]" for
         (FT, sides, formulation, damped, timestepper) in column_update_cases
 
     grid = column_update_grid(FT, sides, formulation)
