@@ -1526,7 +1526,7 @@ core) turns it into the change of the continuity-density-weighted prognostic.
 # the total density that weighted the mass fluxes: the one the solve was weighted with for the latter.
 @inline sedimentation_content_tendency(i, j, k, grid, ::Tuple{}, args...) = zero(grid)
 
-@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, content_args...)
+@inline function sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes::M, ρ, content_args...) where M
     F⁻ = map(condensate -> mass_fluxes(i, j, k,     grid, condensate, wᵗ, ρ), condensates)
     F⁺ = map(condensate -> mass_fluxes(i, j, k + 1, grid, condensate, wᵗ, ρ), condensates)
     return content_tendency(i, j, k, grid, condensates, wᵗ, F⁻, F⁺, ρ, content_args...)

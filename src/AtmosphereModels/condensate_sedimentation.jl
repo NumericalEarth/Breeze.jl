@@ -10,13 +10,13 @@ end
 sedimentation_kernel(arch) = _sediment_falling_cells!
 sedimentation_kernel(::ReactantState) = _sediment_cells! # a traced kernel takes no data-dependent branch
 
-@kernel function _sediment_cells!(φ, grid, Δt, condensates, wᵗ, mass_fluxes, ρ, content_args)
+@kernel function _sediment_cells!(φ, grid, Δt, condensates, wᵗ, mass_fluxes::M, ρ, content_args) where M
     i, j, k = @index(Global, NTuple)
     @inbounds φ[i, j, k] += Δt * sedimentation_content_tendency(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ, content_args...)
 end
 
 # The contents are the expensive part, and most cells have no condensate falling through their faces
-@kernel function _sediment_falling_cells!(φ, grid, Δt, condensates, wᵗ, mass_fluxes, ρ, content_args)
+@kernel function _sediment_falling_cells!(φ, grid, Δt, condensates, wᵗ, mass_fluxes::M, ρ, content_args) where M
     i, j, k = @index(Global, NTuple)
     F⁻ = falling_mass_fluxes(i, j, k,   grid, condensates, wᵗ, mass_fluxes, ρ)
     F⁺ = falling_mass_fluxes(i, j, k+1, grid, condensates, wᵗ, mass_fluxes, ρ)
@@ -28,7 +28,7 @@ end
 # Condensate that does not fall is transported at `wᵗ + 0`: its two fluxes deliver the same content, and cancel.
 @inline falling_condensate(i, j, k, condensate) = @inbounds condensate.velocity[i, j, k] != 0
 
-@inline falling_mass_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes, ρ) =
+@inline falling_mass_fluxes(i, j, k, grid, condensates, wᵗ, mass_fluxes::M, ρ) where M =
     map(condensates) do condensate
         falling_condensate(i, j, k, condensate) ? mass_fluxes(i, j, k, grid, condensate, wᵗ, ρ) : (zero(grid), zero(grid))
     end
