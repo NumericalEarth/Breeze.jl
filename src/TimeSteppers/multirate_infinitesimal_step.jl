@@ -1552,12 +1552,13 @@ post_loop_scalar_tendency_kernel(::TwoRegisterStorage, ts, model) =
 whole_scalar_tendencies(::ReactantState, ts, model) = add_scalar_tendency! # face fluxes are not timed there
 
 # The loop has used up the momentum tendencies, and `update_state!` builds them anew, so their fields hold the
-# scalars' fluxes in between; `assemble_scalar_forcings!` clears them. Over terrain, the loop's perturbation
-# pressure gradients, which every substep writes before it reads them, hold the horizontal mass fluxes of the air.
+# scalars' fluxes in between; `assemble_scalar_forcings!` clears them. Over terrain, the loop's predictors,
+# which every substep writes before it reads them, hold the horizontal mass fluxes of the air.
 function whole_scalar_tendencies(arch, ts, model)
     (; ρu, ρv, ρw) = ts.Gⁿ
-    gradients = ts.substepper.perturbation_pressure_gradient
-    storage = isnothing(gradients) ? nothing : gradients.predictor
+    (; density_predictor, density_potential_temperature_predictor) = ts.substepper
+    storage = model.dynamics isa TerrainCompressibleDynamics ?
+              (x = density_predictor, y = density_potential_temperature_predictor) : nothing
     return face_flux_scalar_tendencies(model, (x = ρu, y = ρv, z = ρw), storage)
 end
 
