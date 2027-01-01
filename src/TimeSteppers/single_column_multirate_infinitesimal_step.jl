@@ -95,9 +95,8 @@ function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, 
     tick_stage!(model.clock, corrected_Δt, Δt)
 
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
-
     microphysics_model_update!(model.microphysics, model)
+    update_state!(model, callbacks; compute_tendencies = true)
     step_lagrangian_particles!(model, Δt)
 
     return nothing

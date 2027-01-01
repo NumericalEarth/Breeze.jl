@@ -80,6 +80,7 @@ const TEST_GROUPS = Dict(
         "compressible_saturation_adjustment",
         "datetime_clock",
         "doctests",
+        "ecckd_clear_sky_pair",
         "kessler_forcing_stability",
         "kinematic_driver",
         "lagrangian_particles",
