@@ -131,7 +131,7 @@ push!(three_sweep_cases, (Float64, :inside, true, true, true))
         (FT, name, implicit_advection, bounded, damped) in vcat(three_sweep_cases, flat_cases)
 
     grid = substep_grid(FT, bump; bounded, terrain = name !== :flat)
-    kw = (; pairing = name === :flat ? nothing : pairings[name], implicit_advection, damped)
+    kw = (; pairing = name === :flat ? pairings.default : pairings[name], implicit_advection, damped)
     vertical_update = name === :flat ? ThreeSweepColumn(workgroup = (3, 2), maximum_registers = 96) : ThreeSweepColumn()
     separate = substep_model(FT, grid; kw...)
     three_sweep = substep_model(FT, grid; vertical_update, kw...)
