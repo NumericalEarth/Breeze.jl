@@ -116,7 +116,7 @@ end
     j = jᵇ + row_offset
     c = batch_column(i, jᵇ, Nx)
     N = number_of_layers(workspace)
-    Nf = size(F_up, 3)
+    Nf = number_of_grid_faces(workspace)   # not `size(F_up, 3)`, which counts the halos
     Nₑ = N + 1 - Nf
     weights = gas_model.longwave_weights
     𝒯 = workspace.transmittance
@@ -206,7 +206,7 @@ end
     j = jᵇ + row_offset
     c = batch_column(i, jᵇ, Nx)
     N = number_of_layers(workspace)
-    Nf = size(F_up, 3)
+    Nf = number_of_grid_faces(workspace)   # not `size(F_up, 3)`, which counts the halos
     Nₑ = N + 1 - Nf
     weights = gas_model.shortwave_weights
     @inbounds μ = workspace.cos_zenith[column_index(i, j, Nx)]
