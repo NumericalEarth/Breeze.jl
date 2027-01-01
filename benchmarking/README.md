@@ -440,3 +440,35 @@ To add a new benchmark case:
   large-eddy simulation framework: Model formulation, dynamical-core validation
   and performance benchmarks. *Journal of Advances in Modeling Earth Systems*,
   12, e2020MS002100. https://doi.org/10.1029/2020MS002100
+
+## Moist convection on one GPU
+
+The L4 workflow runs three Float32 cases on a 128 × 128 × 128 grid. Each starts
+with the same analytic updrafts, vapor profile, rain and cloud liquid. P3 starts
+with ice and particle numbers. The one-moment case starts with cloud ice and snow.
+The horizontal boundaries are periodic. There is no forcing or file output in
+the timed loop.
+
+| Case | Dynamics | Physics |
+| --- | --- | --- |
+| Flat | Anelastic, Float32 pressure solve | P3 |
+| Terrain | Split-explicit MIS6, adaptive implicit vertical advection | One-moment mixed phase, non-equilibrium |
+| Terrain with radiation | Same as terrain | P3 and NumericalRadiation ecCKD every fourth step |
+
+From the benchmarking directory, run the three cases separately.
+
+```sh
+julia -O0 --project test/moist_convection.jl  # optional small CPU check
+common=(--configuration moist_convection --size 128x128x128 --dt 1 --warmup_steps 8 --time_steps 16 --profile_kernels)
+terrain=(--dynamics compressible_splitexplicit --timestepper MultirateInfinitesimalStep --substeps 48)
+julia --project run_benchmarks.jl "${common[@]}" --dynamics anelastic --microphysics P3
+julia --project run_benchmarks.jl "${common[@]}" "${terrain[@]}" --microphysics 1M_MixedNonEquilibrium
+julia --project run_benchmarks.jl "${common[@]}" "${terrain[@]}" --microphysics P3
+```
+
+Each invocation replaces the local result files. CI runs them in separate jobs.
+The fixed one-second step and acoustic substep setting exercise the same amount
+of scheduled work from run to run. Compare each case with its own history.
+The two terrain cases differ in both radiation and microphysics, so subtracting
+their timings cannot isolate the cost of P3. The profiler rebuilds each model
+after timing and reports launches per step and the ten most expensive kernels.

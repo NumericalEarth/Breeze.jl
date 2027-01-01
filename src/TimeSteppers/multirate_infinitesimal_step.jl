@@ -1933,9 +1933,8 @@ function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt;
             set_multirate_stage!(ts, i + 1, Δt)
             Δc = i == 1 ? c[1] : c[i] - c[i-1]
             tick_stage!(model.clock, Δc * Δt)
-            # The update after the first stage checks the radiation schedule, as in `SSPRungeKutta3`
-            update_stage_state!(model, callbacks, i)
-            # After the update, so that the increments are those of the state it leaves,
+            update_state!(model, callbacks; compute_tendencies = true)
+            # After `update_state!`, so that the increments are those of the state it leaves,
             # with its negative-moisture correction (see `stage_increment_source`).
             store_stage_increment!(ts, model, i, Δt)
             cache_transport_velocity!(model)

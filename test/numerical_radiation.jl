@@ -12,11 +12,12 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: standard_ozone_profile, top_face_pressure, bottom_face_pressure,
                                dynamics_pressure, total_density, specific_humidity, materialize_background_atmosphere,
-                               _update_radiation!
+                               _update_radiation!, update_radiation!
 using Adapt: adapt
 using Dates
 using GPUArraysCore: @allowscalar
 using Oceananigans
+using Oceananigans.Architectures: on_architecture
 using Oceananigans.Units
 using Test
 
@@ -475,6 +476,69 @@ end
         @test ℐ₂[end] ≈ -S₀[2] * μ₀[2]
     end
 
+    @testset "Dark columns [$(FT)]" for FT in test_float_types()
+        # Columns in the dark are not solved: their shortwave fluxes are stored as zeros. Lit, twilight
+        # and dark columns share the batches (and one batch is all dark), each lit column equals the
+        # model with its sun as a scalar, and a column that turns dark keeps no flux of the solve before.
+        Oceananigans.defaults.FloatType = FT
+        grid = RectilinearGrid(default_arch, FT; size = (4, 3, shared_levels), x = (0, 4), y = (0, 3), z = (0, 3kilometers),
+                               topology = (Periodic, Periodic, Bounded))
+        constants = ThermodynamicConstants()
+        reference_state = ReferenceState(grid, constants; base_pressure = 101325, potential_temperature = 300)
+        dynamics = AnelasticDynamics(reference_state)
+
+        function solved(cos_zenith; column_batches = nothing)
+            rtm = RadiativeTransferModel(grid, EcCKDOptics(), constants;
+                                         surface_temperature = 300, surface_albedo = 0.1,
+                                         solar_position = FixedCosineZenith(cos_zenith), column_batches)
+            atmosphere = AtmosphereModel(grid; dynamics, radiation = rtm)
+            set!(atmosphere; θ = (x, y, z) -> 300 + 0.01 * z / 1000, qᵗ = (x, y, z) -> 0.015 * exp(-z / 2500))
+            return rtm, atmosphere
+        end
+
+        shortwave(rtm) = (Array(interior(rtm.upwelling_shortwave_flux)),
+                          Array(interior(rtm.downwelling_shortwave_flux)))
+
+        # The second row is all dark; the others mix day, twilight and night
+        μ₀ = FT[0.6 0 0.25; 0 -0.3 1f-6; -1f-6 0 0.9; 1f-3 -1 0]
+        dark = μ₀ .<= 0
+        radiation, model = solved(on_architecture(default_arch, copy(μ₀)); column_batches = 3)
+        @test radiation.atmospheric_state.rows == 1
+        ℐ_up, ℐ_dn = shortwave(radiation)
+
+        for i in 1:4, j in 1:3
+            if dark[i, j]
+                @test all(iszero, ℐ_up[i, j, :])
+                @test all(iszero, ℐ_dn[i, j, :])
+            else
+                @test ℐ_dn[i, j, end] < 0
+                @test all(<=(0), ℐ_dn[i, j, :])
+                @test all(>=(0), ℐ_up[i, j, :])
+            end
+        end
+
+        for (i, j) in ((1, 1), (2, 3), (4, 1))
+            up, dn = shortwave(first(solved(μ₀[i, j])))
+            @test ℐ_up[i, j, :] == up[i, j, :]
+            @test ℐ_dn[i, j, :] == dn[i, j, :]
+        end
+
+        @test all(isfinite, Array(interior(radiation.flux_divergence)))
+
+        # Day and night change places in the solver's cosines (a fixed sun is not updated again). The
+        # state is horizontally uniform, so the fluxes change places with them, and every column that
+        # was lit now holds zeros.
+        ℐ_lw = Array(interior(radiation.upwelling_longwave_flux))
+        μ = radiation.atmospheric_state.cos_zenith
+        copyto!(μ, reverse(Array(μ)))
+        _update_radiation!(radiation, model)
+        swapped_up, swapped_dn = shortwave(radiation)
+        @test swapped_up == reverse(ℐ_up, dims = (1, 2))
+        @test swapped_dn == reverse(ℐ_dn, dims = (1, 2))
+        @test all(iszero, swapped_dn[reverse(dark), :])
+        @test Array(interior(radiation.upwelling_longwave_flux)) == ℐ_lw
+    end
+
     @testset "Allocation scaling" begin
         # The update allocates only the fixed overhead of its kernel launches, not per column:
         # 16 and 64 columns allocate the same, within 1 KiB. (A single column is one block of
@@ -549,14 +613,19 @@ end
         @allowscalar @test ℐ_lw_up[1, 1, 1] > 100
         interior(ℐ_lw_up) .= 0
 
-        # Scheduled updates happen in the first-stage update_state! of a step (clock at stage 2)
-        model.clock.stage = 2
+        # Scheduled solves happen once per step, in the update at the start of a step (stage 1);
+        # the updates after intermediate stages never solve
         model.clock.iteration = 1
-        Oceananigans.TimeSteppers.update_state!(model; compute_tendencies = false)
+        update_radiation!(model.radiation, model)
         @allowscalar @test ℐ_lw_up[1, 1, 1] == 0
 
         model.clock.iteration = 3
+        model.clock.stage = 2
         Oceananigans.TimeSteppers.update_state!(model; compute_tendencies = false)
+        @allowscalar @test ℐ_lw_up[1, 1, 1] == 0
+
+        model.clock.stage = 1
+        update_radiation!(model.radiation, model)
         @allowscalar @test ℐ_lw_up[1, 1, 1] > 100
     end
 

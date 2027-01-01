@@ -54,6 +54,8 @@ export
     AllSkyOptics,
     EcCKDOptics,
     CloudScatteringTables,
+    DeferredWavelengthIntegration,
+    InlineWavelengthIntegration,
     OverlyingAtmosphereColumn,
     standard_atmosphere_temperature,
     AbstractSolarPosition,

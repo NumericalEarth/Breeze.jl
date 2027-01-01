@@ -528,13 +528,3 @@ end
 scalar_implicit_sedimentation_step!(model, Δt_stage) =
     implicit_sedimentation_step!(model, Δt_stage, tendency_transport_velocities(model), model.formulation,
                                  scalar_implicit_density(model))
-
-#####
-##### The state update between the stages of a multistage step
-#####
-
-# The update after the first stage checks the radiation schedule (`update_state!`), and those after the later stages
-# update the radiation between its solves, so that a step checks the schedule once (as in `SSPRungeKutta3`).
-update_stage_state!(model, callbacks, stage) =
-    stage == 1 ? update_state!(model, callbacks; compute_tendencies = true) :
-                 AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)

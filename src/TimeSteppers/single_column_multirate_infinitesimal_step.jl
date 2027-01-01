@@ -84,7 +84,7 @@ function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, 
             set_multirate_stage!(ts, i + 1, Δt)
             Δc = i == 1 ? c[1] : c[i] - c[i-1]
             tick_stage!(model.clock, Δc * Δt)
-            update_stage_state!(model, callbacks, i)
+            update_state!(model, callbacks; compute_tendencies = true)
             store_stage_increment!(ts, model, i, Δt)
         end
     end
@@ -95,9 +95,12 @@ function OceananigansTimeSteppers.time_step!(model::SingleColumnMultirateModel, 
     tick_stage!(model.clock, corrected_Δt, Δt)
 
     step_closure_prognostics!(model.closure_fields, model.closure, model, Δt)
-    AtmosphereModels.update_state_between_radiation_solves!(model, callbacks)
-
     microphysics_model_update!(model.microphysics, model)
+
+    # The state the next step starts from, as in `SSPRungeKutta3`: solves scheduled radiation and
+    # builds the tendencies of the next step's first stage.
+    update_state!(model, callbacks; compute_tendencies = true)
+
     step_lagrangian_particles!(model, Δt)
 
     return nothing
