@@ -277,8 +277,8 @@ end
     ωᵃ = ifelse(activation.mass > 0, activation.relaxation, zero(FT))
     activation_share = activating.fraction * (1 + Δt * ωᵃ) /
                        (1 + Δt * (cloud_relaxation + rain_relaxation + activating.fraction * ωᵃ))
-    cloud_relaxation = seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share,
-                                               c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
+    cloud_relaxation = seeded_cloud_relaxation(p3.cloud_relaxation, p3, cloud_relaxation, activation,
+                                               activation_share, c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
     shared_decay = 1 + Δt * (cloud_relaxation + rain_relaxation + activating.fraction * ωᵃ)
     activation_share = activating.fraction * (1 + Δt * ωᵃ) / shared_decay
     activation = (; mass = activation.mass * activation_share, number = activation.number * activation_share)
@@ -327,8 +327,11 @@ end
 # seeds them: its cloud `c̃` and number `ñ` with the seed mass and number of `activation` over
 # `Δt` (the share `activation_share` of it that the shared decay leaves), and the prescribed
 # number where the number is not prognostic. Where activation seeds nothing, the coefficient of
-# the rate state, `cloud_relaxation`.
-@inline function seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share, c̃, ñ, Δt, ρ, Dᵛ)
+# the rate state, `cloud_relaxation`. With a fixed timescale it is that coefficient everywhere.
+@inline seeded_cloud_relaxation(::CondensationTimescaleRelaxation, p3, cloud_relaxation, args...) = cloud_relaxation
+
+@inline function seeded_cloud_relaxation(::DiffusionalGrowthRelaxation, p3, cloud_relaxation, activation,
+                                         activation_share, c̃, ñ, Δt, ρ, Dᵛ)
     seeded = activation.mass > 0
     qᶜˡ = max(0, c̃) + Δt * activation_share * activation.mass
     nᶜˡ = seeded_cloud_number(p3.aerosol, p3, max(0, ñ) + Δt * activation_share * activation.number, ρ)

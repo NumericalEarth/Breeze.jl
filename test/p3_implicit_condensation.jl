@@ -13,12 +13,13 @@ using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperti
                                                        compute_p3_process_rates, liquid_equilibrium_condensate
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, with_moisture, saturation_specific_humidity,
-                             PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
+                             PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure,
+                             liquid_latent_heat
 using Oceananigans: CPU, RectilinearGrid, Flat, Bounded, TendencyCallsite
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
 using Breeze.AtmosphereModels: PrescribedStatistics
-using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
+using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses, AerosolActivation, AerosolMode
 using Test
 
 const PPP = PredictedParticleProperties
@@ -40,12 +41,12 @@ cell_microphysics(qᶜˡ, nᶜˡ; qʳ = zero(qᶜˡ), nʳ = zero(qᶜˡ)) =
 
 # The rates of one cell at the state (qᵛ, qᶜˡ), for a stage of length Δt that starts from that
 # state (c̃ = qᶜˡ), or without a stage (the explicit rates)
-function stage_rates(p3, qᵛ, qᶜˡ, constants, Δt; qʳ = zero(qᵛ), nʳ = zero(qᵛ))
+function stage_rates(p3, qᵛ, qᶜˡ, constants, Δt; nᶜˡ = oftype(qᵛ, 1e8), qʳ = zero(qᵛ), nʳ = zero(qᵛ))
     FT = typeof(qᵛ)
     ρ = one(FT)
     𝒰 = cell_state(qᵛ, qᶜˡ, constants)
-    ℳ = cell_microphysics(qᶜˡ, FT(1e8); qʳ, nʳ)
-    stage = isnothing(Δt) ? nothing : LiquidRelaxationStage(FT(Δt), qᶜˡ, FT(1e8), true)
+    ℳ = cell_microphysics(qᶜˡ, FT(nᶜˡ); qʳ, nʳ)
+    stage = isnothing(Δt) ? nothing : LiquidRelaxationStage(FT(Δt), qᶜˡ, FT(nᶜˡ), true)
     return compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, nothing, temperature(𝒰, constants),
                                     zero(FT), zero(FT), nothing, stage)
 end
@@ -477,6 +478,31 @@ end
     for Δt in (0.1, 1.0, 10.0, 1e3, 1e5)
         r = stage_rates(p3, qᵛ, zero(FT), constants, Δt)
         @test 0 < Δt * r.ccn_activation_mass ≤ seed * (1 + 1e-12)
+    end
+end
+
+# The droplets that activation seeds grow at the fixed rate too, however fast their diffusional growth is
+@testset "Fixed condensation timescale where activation seeds droplets [$label]" for (label, aerosol) in
+        (("prescribed number", nothing), ("aerosol activation", AerosolActivation(AerosolMode(Float64))))
+    constants = ThermodynamicConstants(Float64)
+    τ = 1e3
+    cloud = PPP.CloudDroplets(Float64; condensation_timescale = τ)
+    fixed = P3Microphysics(Float64; aerosol, cloud, cloud_relaxation = PPP.CondensationTimescaleRelaxation())
+    physical = P3Microphysics(Float64; aerosol, cloud)
+    ωᵃ = isnothing(aerosol) ? 1 / fixed.process_rates.sink_limiting_timescale : 1 / aerosol.activation_timescale
+
+    qᵛ = cell_saturation(0.0, constants) + 1e-4
+    𝒰 = cell_state(qᵛ, 0.0, constants)
+    T = temperature(𝒰, constants)
+    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰, constants), constants, PlanarLiquidSurface())
+    for Δt in (1.0, 10.0, 100.0)
+        rates = stage_rates(fixed, qᵛ, 0.0, constants, Δt; nᶜˡ = 0.0)
+        @test rates.ccn_activation_mass > 0
+        ξˡ = PPP.liquid_psychrometric_correction(constants, liquid_latent_heat(T, constants), qᵛ⁺ˡ, T)
+        εˡ = ξˡ / τ
+        @test rates.condensation ≈ εˡ * (qᵛ - qᵛ⁺ˡ) / ξˡ / (1 + Δt * (εˡ + ωᵃ)) rtol = 1e-10
+        # The size-dependent rate of the same droplets is faster
+        @test stage_rates(physical, qᵛ, 0.0, constants, Δt; nᶜˡ = 0.0).condensation > 2 * rates.condensation
     end
 end
 
