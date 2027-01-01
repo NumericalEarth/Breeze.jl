@@ -1,7 +1,7 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
-                               scalar_advective_tendency, specific_scalar_fields
+                               scalar_advective_tendency, specific_scalar_fields, explicit_vertical_velocityᶜᶜᶠ
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
                                     step_start_force_state, store_step_start_force_state!,
@@ -11,7 +11,6 @@ using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_diverg
 using Breeze.RoundingTreatments: rounding_error
 
 using Oceananigans: prognostic_fields, CenterField, XFaceField, YFaceField, ZFaceField, architecture
-using Oceananigans.Advection: explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Architectures: ReactantState, child_architecture
 using Oceananigans.Grids: topology, Periodic, Flat
 using Oceananigans.Operators: Axᶠᶜᶜ, Ayᶜᶠᶜ, ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, δxᶜᵃᵃ, δyᵃᶜᵃ
@@ -1481,15 +1480,13 @@ end
 
 @inline scalar_mass_flux(i, j, k, grid, ::Val{:z}, advection, ρ, U) =
     @inbounds Azᶜᶜᶠ(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ρ) *
-              explicit_vertical_fraction(i, j, k, grid, advection, U.w) * U.w[i, j, k]
+              explicit_vertical_velocity(i, j, k, grid, advection, U.w)
 
-# The fraction of the vertical velocity `w` that `advection` transports explicitly.
-@inline explicit_vertical_fraction(i, j, k, grid, ::Nothing, w) = one(grid)
+# The part of the vertical velocity `w` that `advection` transports explicitly.
+@inline explicit_vertical_velocity(i, j, k, grid, ::Nothing, w) = @inbounds w[i, j, k]
 
-@inline function explicit_vertical_fraction(i, j, k, grid, advection, w)
-    scheme = vertical_scheme(advection)
-    return explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, OceananigansTimeSteppers.time_discretization(scheme), w)
-end
+@inline explicit_vertical_velocity(i, j, k, grid, advection, w) =
+    explicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, OceananigansTimeSteppers.time_discretization(vertical_scheme(advection)), w)
 
 # R₂ = Ξ₂₂ F₂ + Ξ₂₁ F₁ in one direction, evaluated where it is read from the stored F₁ and the
 # state F₂ is formed from. Stored, it would need a field of its own next to the sums that stage 2
@@ -1635,7 +1632,7 @@ end
 # operator carries both with one reconstruction of the scalar. The vertical component is the
 # explicitly transported one: the fraction of `velocity` that `advection` transports explicitly,
 # as the mass fluxes of the correction are (`scalar_mass_flux`), plus the correction's, which the
-# operator takes as it is (`explicit_velocity_scaleᶜᶜᶠ`).
+# operator takes as it is (`explicit_vertical_velocityᶜᶜᶠ`).
 struct MassConsistentVelocity{D, U, R, P, G, A}
     direction :: D
     velocity :: U
@@ -1667,13 +1664,12 @@ end
                                                        Ayᶜᶠᶜ(i, j, k, v.grid), ℑyᵃᶠᵃ(i, j, k, v.grid, v.density))
 
 @inline Base.getindex(w::MCV{Val{:z}}, i, j, k) =
-    @inbounds explicit_vertical_fraction(i, j, k, w.grid, w.advection, w.velocity) * w.velocity[i, j, k] +
+    @inbounds explicit_vertical_velocity(i, j, k, w.grid, w.advection, w.velocity) +
               mass_flux_velocity(correction_mass_flux(i, j, k, w.grid, w.mass_flux),
                                  Azᶜᶜᶠ(i, j, k, w.grid), ℑzᵃᵃᶠ(i, j, k, w.grid, w.density))
 
 # The vertical component is already the explicitly transported velocity.
-@inline Oceananigans.Advection.explicit_velocity_scaleᶜᶜᶠ(i, j, k, grid, scheme, ::AdaptiveVerticallyImplicitDiscretization,
-                                                         ::MCV) = one(grid)
+@inline AtmosphereModels.explicit_vertical_velocityᶜᶜᶠ(i, j, k, grid, ::AdaptiveVerticallyImplicitDiscretization, w::MCV) = @inbounds w[i, j, k]
 
 # The microphysical sources are added between that build and the assembly. Sinks are budgeted
 # against what the stage start and every other tendency leave of a species, advection and

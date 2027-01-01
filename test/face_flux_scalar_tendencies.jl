@@ -61,23 +61,22 @@ end
     @test minimum(model.advection.ρa.bounds.reconstruction_limiter) < 1/2
 
     tracer_density_to_specific!(model)
+    Oceananigans.Advection.update_advection!(model.advection, model)
     build = post_loop_scalar_tendency_kernel(model.timestepper, model)
     @test build isa FaceFluxScalarTendencies
     Ga, Gb = built_tendencies(model, build)
     Gaʳ, Gbʳ = built_tendencies(model, add_scalar_tendency!)
 
-    # The limiter leaves out reconstructions that cannot change it, and is that of Oceananigans: its kernel,
-    # compiled apart, rounds one unit in the last place differently in a few cells
-    θ = model.advection.ρa.bounds.reconstruction_limiter
-    Oceananigans.Advection.update_advection!(model.advection, model)
-    θ_off_bounds = Array(parent(θ))
+    # The limiter of Oceananigans gives the same tendency. θ itself is sensitive to rounding next to a bound, where
+    # the limited values are not.
     Oceananigans.Advection.update_bounds_preserving_limiter!(model.advection.ρa, model.grid, model.tracers.ρa, nothing, nothing)
-    @test maximum(abs, Array(parent(θ)) .- θ_off_bounds) ≤ 4 * eps(FT)
+    Gaᵒ, _ = built_tendencies(model, build)
     tracer_specific_to_density!(model)
 
     # The two contract their multiply-adds differently
     @test maximum(abs, Gaʳ) > 0
     @test maximum(abs, Ga .- Gaʳ) ≤ 200 * eps(FT) * maximum(abs, Gaʳ)
+    @test maximum(abs, Ga .- Gaᵒ) ≤ 200 * eps(FT) * maximum(abs, Gaʳ)
     @test Gb == Gbʳ # without bounds, the same kernel
 end
 
