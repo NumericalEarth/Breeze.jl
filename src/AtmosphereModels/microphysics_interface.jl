@@ -1520,7 +1520,7 @@ core) turns it into the change of the continuity-density-weighted prognostic.
                                    total_density(dynamics), formulation, dynamics, constants, microphysics,
                                    microphysical_fields, specific_prognostic_moisture, temperature)
 
-# The tendency from the part of each condensate's mass fluxes that `mass_fluxes` selects:
+# `condensates` is a tuple of `SedimentingCondensate`s, and `mass_fluxes` selects the part of their mass fluxes:
 # `explicit_condensate_mass_fluxes` for the part the tracer tendency applies,
 # `implicit_condensate_mass_fluxes` for the remainder the adaptive implicit solve applied. `ρ` is
 # the total density that weighted the mass fluxes: the one the solve was weighted with for the latter.
@@ -1829,8 +1829,12 @@ function precipitation_flux(model; condensates = keys(model.sedimentation))
                                                          transport_velocities(model).w)
 end
 
-@inline precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ) =
-    -ℑzᵃᵃᶠ(i, j, k, grid, ρ) * sedimentation_face_flux(i, j, k, grid, condensates, wᵗ, ρ) / Azᶜᶜᶠ(i, j, k, grid)
+@inline function precipitation_flux_kernel(i, j, k, grid, condensates, ρ, wᵗ)
+    ρᶠ = ℑzᵃᵃᶠ(i, j, k, grid, ρ)
+    Az = Azᶜᶜᶠ(i, j, k, grid)
+    F = sedimentation_face_flux(i, j, k, grid, condensates, wᵗ, ρ)
+    return -ρᶠ * F / Az
+end
 
 @inline sedimentation_face_flux(i, j, k, grid, ::Tuple{}, wᵗ, ρ) = zero(grid)
 

@@ -15,6 +15,7 @@ using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans
+using Oceananigans.Architectures: ReactantState, child_architecture
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: CenterField, ZFaceField, ZeroField

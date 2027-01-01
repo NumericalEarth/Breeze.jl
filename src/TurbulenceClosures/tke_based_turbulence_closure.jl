@@ -264,7 +264,7 @@ the diffusivities, `Inf` by default. The Richardson number of
 [`RationalStabilityFunction`](@ref) is ``Ri = N² / (S² + S²ᵐⁱⁿ)``, with ``S²ᵐⁱⁿ`` the
 `minimum_shear_squared`, so that it is finite and continuous where the shear vanishes.
 """
-struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
+struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SI} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
     mixing_length :: ML                   # the primary mixing length ℓ
     stability_functions :: SF             # Sᵘ, Sᶜ, Sᵉ, Sᴰ
     static_stability :: SS                # how N² is diagnosed
@@ -274,6 +274,7 @@ struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT} <: AbstractScalarDiffusivit
     minimum_tke :: FT                     # floor on e inside √e, m² s⁻²
     minimum_shear_squared :: FT           # shear floor S²ᵐⁱⁿ in Ri = N² / (S² + S²ᵐⁱⁿ), s⁻²
     negative_tke_damping_time_scale :: FT # time scale on which negative e is damped, s
+    skip_interior_divergence :: SI        # Val(true) to branch around the interior's zero explicit flux divergences
 end
 
 const TKEClosureArray{TD} = AbstractArray{<:TKEBasedTurbulenceClosure{TD}} where TD
@@ -287,7 +288,8 @@ function Adapt.adapt_structure(to, closure::TKEBasedTurbulenceClosure{TD}) where
                                          adapt(to, closure.maximum_tke_diffusivity),
                                          adapt(to, closure.minimum_tke),
                                          adapt(to, closure.minimum_shear_squared),
-                                         adapt(to, closure.negative_tke_damping_time_scale))
+                                         adapt(to, closure.negative_tke_damping_time_scale),
+                                         closure.skip_interior_divergence)
 end
 
 """Either a single `TKEBasedTurbulenceClosure` or an ensemble array of them."""
@@ -297,12 +299,14 @@ function TKEBasedTurbulenceClosure{TD}(mixing_length::ML, stability_functions::S
                                        maximum_viscosity::FT, maximum_tracer_diffusivity::FT,
                                        maximum_tke_diffusivity::FT, minimum_tke::FT,
                                        minimum_shear_squared::FT,
-                                       negative_tke_damping_time_scale::FT) where {TD, ML, SF, SS, FT}
-    return TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT}(mixing_length, stability_functions, static_stability,
-                                                         maximum_viscosity, maximum_tracer_diffusivity,
-                                                         maximum_tke_diffusivity, minimum_tke,
-                                                         minimum_shear_squared,
-                                                         negative_tke_damping_time_scale)
+                                       negative_tke_damping_time_scale::FT,
+                                       skip_interior_divergence::SI) where {TD, ML, SF, SS, FT, SI}
+    return TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SI}(mixing_length, stability_functions, static_stability,
+                                                             maximum_viscosity, maximum_tracer_diffusivity,
+                                                             maximum_tke_diffusivity, minimum_tke,
+                                                             minimum_shear_squared,
+                                                             negative_tke_damping_time_scale,
+                                                             skip_interior_divergence)
 end
 
 """
@@ -321,6 +325,11 @@ as in uniform or absent wind, where ``N² / S²`` would jump between the stable 
 with the sign of a rounding-level ``N²``. There the stability functions pass from neutral to their
 limits over ``|N²| ∼ Ri^± S²ᵐⁱⁿ``; where ``S² ≫ S²ᵐⁱⁿ`` they are unchanged to relative order
 ``S²ᵐⁱⁿ / S²``. It does not enter [`ConstantStabilityFunctions`](@ref).
+
+With vertically implicit diffusion the explicit vertical fluxes are zero except through the bottom and top
+faces. `skip_interior_divergence = true` skips their divergences in the cells between, which is faster on a
+GPU and changes no result. It puts a branch in the tendency kernels, so it is off by default, and a model on
+`ReactantState` turns it off.
 
 ```jldoctest
 using Breeze
@@ -343,7 +352,8 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                    minimum_shear_squared = 1e-10,
                                    # CATKE's value; atmospheric turbulence evolves faster than the
                                    # ocean's, so a shorter time scale may be more appropriate here.
-                                   negative_tke_damping_time_scale = 1minute) where TD
+                                   negative_tke_damping_time_scale = 1minute,
+                                   skip_interior_divergence = false) where TD
 
     minimum_shear_squared > 0 ||
         throw(ArgumentError("minimum_shear_squared must be positive, so that the Richardson number " *
@@ -361,7 +371,8 @@ function TKEBasedTurbulenceClosure(time_discretization::TD = VerticallyImplicitT
                                          convert(FT, maximum_tke_diffusivity),
                                          convert(FT, minimum_tke),
                                          convert(FT, minimum_shear_squared),
-                                         convert(FT, negative_tke_damping_time_scale))
+                                         convert(FT, negative_tke_damping_time_scale),
+                                         Val(skip_interior_divergence))
 end
 
 TKEBasedTurbulenceClosure(FT::DataType; kw...) =
@@ -499,17 +510,27 @@ function Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, trace
     return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², ℓ, ℓˢ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients)
 end
 
-# With vertically implicit diffusion the explicit diffusive flux of a scalar is nonzero only through the bottom
-# and top faces. The generic divergence evaluates it in every cell to select zero, so skip it in the interior.
-@inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρ, closure::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) =
+# With vertically implicit diffusion the explicit fluxes are zero except those of the scalars and of horizontal
+# momentum through the bottom and top faces. The generic divergences evaluate them in every cell to select zero;
+# `skip_interior_divergence` branches around them in the cells between.
+const InteriorSkippingTKEClosure =
+    TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization, <:Any, <:Any, <:Any, <:Any, Val{true}}
+
+@inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
     1 < k < grid.Nz ? zero(grid) : scalar_flux_divergence(i, j, k, grid, ρ, closure, args...)
 
-# The same holds for the stress: of its fluxes only those of horizontal momentum through the bottom and top faces are explicit.
-@inline AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid, ρ, closure::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) =
+@inline AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
     1 < k < grid.Nz ? zero(grid) : x_stress_divergence(i, j, k, grid, ρ, closure, args...)
 
-@inline AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid, ρ, closure::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) =
+@inline AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
     1 < k < grid.Nz ? zero(grid) : y_stress_divergence(i, j, k, grid, ρ, closure, args...)
+
+# A traced kernel takes no branch
+AtmosphereModels.materialize_closure(closure::InteriorSkippingTKEClosure, scalar_names, arch) =
+    Utils.with_tracers(scalar_names, child_architecture(arch) isa ReactantState ? without_interior_skip(closure) : closure)
+
+without_interior_skip(closure::TKEBasedTurbulenceClosure{TD}) where TD =
+    TKEBasedTurbulenceClosure{TD}(ntuple(n -> getfield(closure, n), fieldcount(typeof(closure)) - 1)..., Val(false))
 
 @inline AtmosphereModels.∂ⱼ_𝒯₃ⱼ(i, j, k, grid, ρ, ::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) = zero(grid)
 
@@ -954,7 +975,8 @@ function Base.show(io::IO, closure::TKEBasedTurbulenceClosure)
               "├── maximum_tke_diffusivity: ", prettysummary(closure.maximum_tke_diffusivity), '\n',
               "├── minimum_tke: ", prettysummary(closure.minimum_tke), '\n',
               "├── minimum_shear_squared: ", prettysummary(closure.minimum_shear_squared), '\n',
-              "└── negative_tke_damping_time_scale: ", prettysummary(closure.negative_tke_damping_time_scale))
+              "├── negative_tke_damping_time_scale: ", prettysummary(closure.negative_tke_damping_time_scale), '\n',
+              "└── skip_interior_divergence: ", closure isa InteriorSkippingTKEClosure)
 end
 
 # All closure fields are recomputed by update_state! from the prognostic state alone.
