@@ -21,7 +21,7 @@ Fields
 - `total_density`: Diagnosed total air density ρ = ρᵈ + Σρˣ (used for thermodynamics, scalar advection, EOS, buoyancy)
 - `dry_mass_fraction`: Dry-air mass fraction qᵈ = ρᵈ/ρ at the momentum locations, a `NamedTuple`
   of an x-face, a y-face, and a z-face field `(x, y, z)`. Diagnosed once per state update and read
-  wherever the pressure gradient and buoyancy act on the dry-air momentum
+  wherever the pressure gradient and buoyancy act on the dry-air momentum. `OneField`s in a dry model
 - `pressure`: Diagnostic pressure field p = ρ Rᵐ T
 - `standard_pressure`: Reference pressure pˢᵗ for potential temperature (default 10⁵ Pa)
 - `base_pressure`: Mean pressure of the reference atmosphere at ``z = 0`` (p₀). The
@@ -234,7 +234,8 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Materialize a stub `CompressibleDynamics` into a full dynamics object with density and pressure fields.
 """
-function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, grid, boundary_conditions, thermodynamic_constants)
+function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, grid, boundary_conditions, thermodynamic_constants,
+                                               microphysics=nothing, formulation=nothing, moisture_density=nothing)
     # Get density boundary conditions if provided
     if haskey(boundary_conditions, :ρᵈ)
         density = CenterField(grid, boundary_conditions=boundary_conditions.ρᵈ)
@@ -310,8 +311,12 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
     # Dry-air mass fraction qᵈ = ρᵈ/ρ at the momentum locations (see `compute_dry_mass_fraction!`).
     # It starts at one, the value `compute_dry_mass_fraction!` gives where there is no air yet, so
     # a model whose state has not been set weights forces as dry air does.
-    dry_mass_fraction = (x=XFaceField(grid), y=YFaceField(grid), z=ZFaceField(grid))
-    foreach(qᵈ -> fill!(qᵈ, 1), dry_mass_fraction) # parent array, halos included; per region on a multi-region grid
+    if moisture_density isa ZeroField # dry model: qᵈ = 1, with nothing to store
+        dry_mass_fraction = (x=OneField(), y=OneField(), z=OneField())
+    else
+        dry_mass_fraction = (x=XFaceField(grid), y=YFaceField(grid), z=ZFaceField(grid))
+        foreach(qᵈ -> fill!(qᵈ, 1), dry_mass_fraction) # parent array, halos included; per region on a multi-region grid
+    end
 
     return CompressibleDynamics(dynamics.time_discretization, density, total_density, pressure,
                                 standard_pressure, base_pressure, reference_state,

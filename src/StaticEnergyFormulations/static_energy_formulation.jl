@@ -113,7 +113,7 @@ function AtmosphereModels.collect_prognostic_fields(formulation::StaticEnergyFor
                                                     microphysical_fields,
                                                     tracers)
     ρs = formulation.energy_density
-    thermodynamic_variables = merge((ρs=ρs,), NamedTuple{(moisture_name,)}((moisture_density,)))
+    thermodynamic_variables = merge((ρs=ρs,), moisture_prognostic_fields(moisture_name, moisture_density))
     dynamics_fields = dynamics_prognostic_fields(dynamics)
     return merge(dynamics_fields, momentum, thermodynamic_variables, microphysical_fields, tracers)
 end

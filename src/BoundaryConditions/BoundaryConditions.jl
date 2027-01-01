@@ -54,7 +54,7 @@ using Oceananigans.BoundaryConditions: BoundaryConditions as OceananigansBC,
                                        Flux,
                                        FieldBoundaryConditions,
                                        Bottom, Top, West, East, South, North
-using Oceananigans.Fields: Field
+using Oceananigans.Fields: Field, ZeroField
 using Oceananigans.Grids: Center, Face, XDirection, YDirection, ZDirection, AbstractGrid, node, znode
 using Oceananigans.Operators: ℑxyᶠᶜᵃ, ℑxyᶜᶠᵃ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ, ℑzᵃᵃᶜ, ℑyzᵃᶠᶜ, ℑyzᵃᶜᶠ, ℑxzᶠᵃᶜ, ℑxzᶜᵃᶠ,
                               ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δzᶜᶜᶜ

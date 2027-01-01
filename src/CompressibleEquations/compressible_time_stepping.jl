@@ -84,6 +84,8 @@ end
 # stencil that reaches into the halo (terrain slope corrections) reads the ratio of the same
 # halo densities it would compute in place.
 function compute_dry_mass_fraction!(model)
+    model.moisture_density isa ZeroField && return nothing # dry model: qᵈ = 1
+
     dynamics = model.dynamics
     qᵈ = dynamics.dry_mass_fraction
     # Per region on a multi-region grid, like the other diagnostic kernels of `update_state!`
@@ -219,6 +221,8 @@ end
 
 function reconcile_densities!(::Val{:dry_density}, model, specific_moisture_given,
                               total_moisture_given, specific_microphysical_names)
+    model.moisture_density isa ZeroField && return AtmosphereModels.compute_total_density!(model) # dry model: ρ = ρᵈ
+
     grid = model.grid
     arch = grid.architecture
     ρᵈ = model.dynamics.dry_density

@@ -21,17 +21,20 @@ Return the default dynamics for the given grid and thermodynamic constants.
 function default_dynamics end
 
 """
-    materialize_dynamics(dynamics_stub, grid, boundary_conditions, thermodynamic_constants, microphysics, formulation)
+    materialize_dynamics(dynamics_stub, grid, boundary_conditions, thermodynamic_constants, microphysics, formulation, moisture_density)
 
 Materialize a dynamics stub into a complete dynamics object with all required fields.
 
-The `microphysics` and `formulation` arguments select the parcel's prognostic state.
+The `microphysics` and `formulation` arguments select the parcel's prognostic state. A `ZeroField`
+`moisture_density` makes the model dry.
 """
 function materialize_dynamics end
 
 # Default: ignore microphysics argument (for backward compatibility)
 materialize_dynamics(d, grid, bcs, constants, microphysics) = materialize_dynamics(d, grid, bcs, constants)
 materialize_dynamics(d, grid, bcs, constants, microphysics, formulation) = materialize_dynamics(d, grid, bcs, constants, microphysics)
+materialize_dynamics(d, grid, bcs, constants, microphysics, formulation, moisture_density) =
+    materialize_dynamics(d, grid, bcs, constants, microphysics, formulation)
 
 """
     materialize_momentum_and_velocities(dynamics, grid, boundary_conditions)
