@@ -205,6 +205,9 @@ function launch_compute_velocities!(model)
     return nothing
 end
 
+# Fields an advection scheme stores once per tendency evaluation rather than recomputing at every read
+update_advection_auxiliaries!(scheme, grid, velocities, momentum) = nothing
+
 function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
     grid = model.grid
     arch = grid.architecture
@@ -219,7 +222,7 @@ function compute_momentum_tendencies!(model::AtmosphereModel, model_fields)
         model.closure,
         model.closure_fields,
         advecting_momentum(model),
-        model.coriolis,
+        momentum_coriolis(model.advection.momentum, model.coriolis),
         model.clock,
         model_fields)
 
@@ -403,6 +406,10 @@ end
 end
 
 function compute_tendencies!(model::AtmosphereModel, callbacks=[])
+    # Exchanges halos between regions, so it runs outside `@apply_regionally`
+    update_momentum_auxiliaries!(model.advection.momentum, model)
+    # Outside the regional launch: the stored fields are exchanged between the regions of a multi-region grid
+    update_advection_auxiliaries!(model.advection.momentum, model.grid, model.velocities, model.momentum)
     @apply_regionally launch_compute_tendencies!(model)
 
     for callback in callbacks

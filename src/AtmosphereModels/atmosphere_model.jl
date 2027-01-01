@@ -378,6 +378,8 @@ function AtmosphereModel(grid;
     closure = materialize_closure(closure, scalar_names, arch)
     closure_fields = build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure)
 
+    steps_velocity(materialized_advection.momentum) && validate_velocity_stepping(dynamics, timestepper)
+
     model = AtmosphereModel(arch,
                             grid,
                             clock,
