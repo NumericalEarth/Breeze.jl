@@ -444,14 +444,17 @@ function return_to_isotropy_time_scaleᶜᶜᶠ end
 const InteriorSkippingTKEClosure =
     TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, Val{true}}
 
-@inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
-    1 < k < grid.Nz ? zero(grid) : scalar_flux_divergence(i, j, k, grid, ρ, closure, args...)
+@inline AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρ,
+                                   closure::InteriorSkippingTKEClosure, closure_fields, id, c, clock, model_fields, buoyancy) =
+    1 < k < grid.Nz ? zero(grid) : scalar_flux_divergence(i, j, k, grid, ρ, closure, closure_fields, id, c, clock, model_fields, buoyancy)
 
-@inline AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
-    1 < k < grid.Nz ? zero(grid) : x_stress_divergence(i, j, k, grid, ρ, closure, args...)
+@inline AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρ,
+                                  closure::InteriorSkippingTKEClosure, closure_fields, clock, model_fields, buoyancy) =
+    1 < k < grid.Nz ? zero(grid) : x_stress_divergence(i, j, k, grid, ρ, closure, closure_fields, clock, model_fields, buoyancy)
 
-@inline AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid, ρ, closure::InteriorSkippingTKEClosure, args...) =
-    1 < k < grid.Nz ? zero(grid) : y_stress_divergence(i, j, k, grid, ρ, closure, args...)
+@inline AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρ,
+                                  closure::InteriorSkippingTKEClosure, closure_fields, clock, model_fields, buoyancy) =
+    1 < k < grid.Nz ? zero(grid) : y_stress_divergence(i, j, k, grid, ρ, closure, closure_fields, clock, model_fields, buoyancy)
 
 # A traced kernel takes no branch
 AtmosphereModels.materialize_closure(closure::InteriorSkippingTKEClosure, scalar_names, arch) =
@@ -460,7 +463,6 @@ AtmosphereModels.materialize_closure(closure::InteriorSkippingTKEClosure, scalar
 without_interior_skip(closure::TKEBasedTurbulenceClosure{TD}) where TD =
     TKEBasedTurbulenceClosure{TD}(ntuple(n -> getfield(closure, n), fieldcount(typeof(closure)) - 1)..., Val(false))
 
-@inline AtmosphereModels.∂ⱼ_𝒯₃ⱼ(i, j, k, grid, ρ, ::TKEBasedTurbulenceClosure{<:VerticallyImplicitTimeDiscretization}, args...) = zero(grid)
 
 @inline Oceananigans.TurbulenceClosures.viscosity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())
 @inline Oceananigans.TurbulenceClosures.diffusivity_location(::FlavorOfTKEClosure) = (Center(), Center(), Face())

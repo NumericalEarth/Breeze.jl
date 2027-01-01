@@ -91,6 +91,7 @@ function p3_with_process_rates(p3, process_rates)
         p3.warm_rain_scheme,
         p3.condensation,
         p3.cloud_relaxation,
+        p3.conditioning,
         p3.arithmetic)
 end
 

@@ -36,7 +36,6 @@ struct PredictedParticlePropertiesMicrophysics{FT, ICE, RAIN, CLOUD, PRP, BC, NM
     condensation :: SG
     # Phase relaxation rate of cloud liquid: `DiffusionalGrowthRelaxation()` or `CondensationTimescaleRelaxation()`
     cloud_relaxation :: CR
-    # Floating-point mode of the P3 tendency kernel: `IEEEArithmetic()` or `FastArithmetic()`
     # Formulations of the switches that round-off can flip; see `P3Conditioning`
     conditioning :: CND
     # Arithmetic of the P3 tendency kernel: `IEEEArithmetic()`, `ApproximateDivision()` or `FastArithmetic()`

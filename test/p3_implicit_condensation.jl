@@ -487,8 +487,12 @@ end
     constants = ThermodynamicConstants(Float64)
     τ = 1e3
     cloud = PPP.CloudDroplets(Float64; condensation_timescale = τ)
-    fixed = P3Microphysics(Float64; aerosol, cloud, cloud_relaxation = PPP.CondensationTimescaleRelaxation())
-    physical = P3Microphysics(Float64; aerosol, cloud)
+    # This analytic denominator is the uniform activation sink; the proportional default
+    # for aerosol activation is checked separately in p3_switch_conditioning.jl.
+    activation_vapor_sink = PPP.UniformActivationSink()
+    fixed = P3Microphysics(Float64; aerosol, cloud, activation_vapor_sink,
+                            cloud_relaxation = PPP.CondensationTimescaleRelaxation())
+    physical = P3Microphysics(Float64; aerosol, cloud, activation_vapor_sink)
     ωᵃ = isnothing(aerosol) ? 1 / fixed.process_rates.sink_limiting_timescale : 1 / aerosol.activation_timescale
 
     qᵛ = cell_saturation(0.0, constants) + 1e-4
