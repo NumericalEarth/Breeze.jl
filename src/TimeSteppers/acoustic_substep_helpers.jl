@@ -351,6 +351,14 @@ function cache_post_loop_transport!(model)
     return nothing
 end
 
+# Call a `TendencyCallsite` callback after the post-loop build. Only its edits of the scalar tendencies
+# take effect there: the loop has already used those of momentum and the thermodynamic variable. In
+# `update_state!` it is the other way around when `scalar_tendencies_in_update_state` is false, since
+# the scalar tendencies are zeroed before the loop. A callback that computes the two separately can
+# extend this method for its type to skip the part that is discarded. By default the whole
+# callback is called again.
+call_post_loop_tendency_callback!(callback, model) = callback(model)
+
 # Build the scalar tendencies with the loop's time-averaged transport velocity, fire the
 # `TendencyCallsite` callbacks again, keep what the next stage's loop needs of them, freeze the
 # transport velocity and assemble the stage forcing. A time stepper that left part of a scalar's
@@ -365,7 +373,7 @@ function compute_post_loop_scalar_tendencies!(timing::PostLoopScalarTendencies, 
     compute_scalar_tendencies!(model, fields(model), transport_velocities(model), kernel)
 
     for callback in callbacks
-        callback.callsite isa TendencyCallsite && callback(model)
+        callback.callsite isa TendencyCallsite && call_post_loop_tendency_callback!(callback, model)
     end
 
     keep_previous_scalar_tendencies!(timing.previous_tendencies, model)
