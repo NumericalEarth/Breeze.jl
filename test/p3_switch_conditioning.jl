@@ -82,6 +82,17 @@ end
         @test evaporation(original, floatmin(FT) / 4) < 0.95 * clear
     end
 
+    @testset "The fixed condensation timescale does not depend on the droplets" begin
+        τ = 100
+        cloud = PPP.CloudDroplets(FT; condensation_timescale = τ)
+        fixed = PredictedParticlePropertiesMicrophysics(FT; aerosol, cloud, cloud_relaxation = PPP.CondensationTimescaleRelaxation())
+        @test fixed.conditioning.activation_vapor_sink isa PPP.ProportionalActivationSink
+        # So many droplets that none activate, and that their diffusional growth is much faster than 1 / τ
+        cell = single_cell_rates(fixed, constants; T = 285, S = 4e-3, qᶜˡ = 2e-4, nᶜˡ = 1e10, Δt = 5)
+        @test cell.rates.ccn_activation_number == 0
+        @test cell.rates.condensation ≈ cell.vapor_excess / τ / (1 + 5 * cell.ξˡ / τ) rtol=1e-2
+    end
+
     @testset "Condensation is continuous where the droplet number crosses the activated number" begin
         S = 1e-3
         cell(p3, nᶜˡ) = single_cell_rates(p3, constants; T = 285, S, qᶜˡ = 1e-4, nᶜˡ)

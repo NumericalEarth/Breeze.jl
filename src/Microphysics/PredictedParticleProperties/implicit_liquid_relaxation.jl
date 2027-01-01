@@ -365,9 +365,9 @@ end
     decay = liquid_relaxation_decay_factors(activation_vapor_sink, Δt, cloud_relaxation, rain_relaxation, ωᵃᶠ,
                                             cloud_excess, rain_excess, activation_excess, p3.arithmetic)
     activation_share = @withmath p3.arithmetic activating.fraction * (1 + Δt * ωᵃ) / decay.activation
-    seeded = stage_cloud_relaxes(activation_vapor_sink, activation, vapor_excess, c̃)
-    cloud_relaxation = seeded_cloud_relaxation(p3, cloud_relaxation, seeded, activation, activation_share,
-                                               c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
+    seeded = stage_cloud_relaxes(activation_vapor_sink, activation, cloud_excess, c̃)
+    cloud_relaxation = seeded_cloud_relaxation(p3.cloud_relaxation, p3, cloud_relaxation, seeded, activation,
+                                               activation_share, c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
     decay = liquid_relaxation_decay_factors(activation_vapor_sink, Δt, cloud_relaxation, rain_relaxation, ωᵃᶠ,
                                             cloud_excess, rain_excess, activation_excess, p3.arithmetic)
     activation_share = @withmath p3.arithmetic activating.fraction * (1 + Δt * ωᵃ) / decay.activation
@@ -453,26 +453,31 @@ end
 #
 # `UniformActivationSink`: where activation seeds droplets. Where the stage leaves another cloud
 # than the rate state holds, the coefficient then changes by a finite amount as activation starts.
-@inline stage_cloud_relaxes(::UniformActivationSink, activation, vapor_excess, c̃) = activation.mass > 0
+@inline stage_cloud_relaxes(::UniformActivationSink, activation, cloud_excess, c̃) = activation.mass > 0
 
-# `ProportionalActivationSink`: wherever cloud grows on a vapor excess, on what the stage leaves of
+# `ProportionalActivationSink`: wherever cloud grows on its own excess, on what the stage leaves of
 # it or on seeds, which includes every cell that activates. The coefficient is then continuous
-# where activation starts, and the rate where the excess vanishes.
-@inline stage_cloud_relaxes(::ProportionalActivationSink, activation, vapor_excess, c̃) =
-    (vapor_excess > 0) & ((c̃ > 0) | (activation.mass > 0))
+# where activation starts, and the rate where the excess vanishes. The excess is that over the
+# equilibrium condensate: a subgrid distribution grows cloud where the grid mean is subsaturated.
+@inline stage_cloud_relaxes(::ProportionalActivationSink, activation, cloud_excess, c̃) =
+    (cloud_excess > 0) & ((c̃ > 0) | (activation.mass > 0))
 
 # The vapor relaxation coefficient of the cloud droplets that the stage leaves where activation
 # seeds them: its cloud `c̃` and number `ñ` with the seed mass and number of `activation` over
 # `Δt` (the share `activation_share` of it that the shared decay leaves), and the prescribed
 # number where the number is not prognostic. Where `seeded` is false (`stage_cloud_relaxes`), the
 # coefficient of the rate state, `cloud_relaxation`.
-@inline function seeded_cloud_relaxation(p3, cloud_relaxation, seeded, activation, activation_share, c̃, ñ, Δt, ρ, Dᵛ)
+@inline function seeded_cloud_relaxation(::DiffusionalGrowthRelaxation, p3, cloud_relaxation, seeded, activation,
+                                         activation_share, c̃, ñ, Δt, ρ, Dᵛ)
     qᶜˡ = max(0, c̃) + Δt * activation_share * activation.mass
     nᶜˡ = seeded_cloud_number(p3.aerosol, p3, max(0, ñ) + Δt * activation_share * activation.number, ρ)
     dsd = diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)
     seeded_relaxation = cloud_vapor_relaxation_coefficient(p3, qᶜˡ, ρ, Dᵛ, dsd.μᶜˡ, dsd.λᶜˡ, dsd.nᶜˡ)
     return ifelse(seeded, max(cloud_relaxation, seeded_relaxation), cloud_relaxation)
 end
+
+# The fixed condensation timescale does not depend on the droplets
+@inline seeded_cloud_relaxation(::CondensationTimescaleRelaxation, p3, cloud_relaxation, args...) = cloud_relaxation
 
 @inline seeded_cloud_number(::Nothing, p3, n, ρ) = @withmath p3.arithmetic p3.cloud.number_concentration / ρ
 @inline seeded_cloud_number(aerosol, p3, n, ρ) = n

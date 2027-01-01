@@ -122,6 +122,20 @@ end
     @test cell_rates(all_processes, qᵛ, 0.0, constants; T, statistics = gaussian(qᵛ⁺ⁱ / 10)).nucleation_number > 0
 end
 
+@testset "P3 subgrid microphysics: seeded cloud grows continuously where the grid mean reaches saturation" begin
+    # Droplets activate in the saturated part of the cell on either side of a saturated grid mean, and grow there
+    constants = ThermodynamicConstants(Float64)
+    qᵛ⁺ = cell_saturation(9.5e-3, constants)
+    p3 = P3Microphysics(Float64; aerosol = AerosolActivation(AerosolMode()),
+                        condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses()))
+    stage = LiquidRelaxationStage(5.0, 0.0, 0.0, true)
+    rates(S) = cell_rates(p3, (1 + S) * qᵛ⁺, 0.0, constants; statistics = gaussian(qᵛ⁺ / 100), nᶜˡ = 0.0, stage)
+    below, above = rates(-2e-4), rates(2e-4)
+    @test below.ccn_activation_number > 0
+    @test below.condensation > 0
+    @test below.condensation ≈ above.condensation rtol = 0.3
+end
+
 @testset "P3 subgrid microphysics: water is conserved and θ is untouched" begin
     constants = ThermodynamicConstants(Float64)
     qᵛ⁺ = cell_saturation(9.5e-3, constants)
