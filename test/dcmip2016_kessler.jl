@@ -1105,10 +1105,10 @@ end
 @testset "Kessler update reads the prognostic state, not stale diagnostics [$FT]" for FT in test_float_types()
     function stale_kessler_column(refresh)
         grid = RectilinearGrid(default_arch, FT; size=16, z=(0, 2400), topology=(Flat, Flat, Bounded))
-        constants = ThermodynamicConstants(FT; saturation_vapor_pressure=TetensFormula())
+        constants = ThermodynamicConstants(FT; saturation_vapor_pressure=TetensFormula(FT))
         reference_state = ReferenceState(grid, constants; base_pressure=101500, potential_temperature=299)
         model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), thermodynamic_constants=constants,
-                                microphysics=DCMIP2016KesslerMicrophysics(), advection=nothing)
+                                microphysics=DCMIP2016KesslerMicrophysics(FT), advection=nothing)
         set!(model; θ = z -> 299 + 3e-3 * z, qᵛ = z -> 0.016 * exp(-z / 2000),
                     qᶜˡ = z -> 6e-4 * exp(-((z - 1200) / 200)^2), qʳ = z -> 2e-3 * exp(-((z - 900) / 300)^2))
 
