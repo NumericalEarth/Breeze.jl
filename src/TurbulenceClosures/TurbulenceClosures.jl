@@ -219,25 +219,26 @@ const VerticallyImplicitVerticalDiffusivity = AbstractScalarDiffusivity{<:Vertic
 # Non-immersed grids bounded in z (an immersed grid keeps the generic operators and their conditional fluxes).
 const VerticallyBoundedUnderlyingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Bounded}
 
-# The levels whose cell has a bottom or top face with an explicit vertical flux.
+# The levels whose cell has a bottom or top face with an explicit vertical flux. The methods below branch on it rather
+# than select with `ifelse`, which would load and compute the vertical flux in every cell.
 @inline explicit_vertical_flux_level(k, grid) = (k == 1) | (k == size(grid, 3))
 
 @inline function AtmosphereModels.∂ⱼ_𝒯₁ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
                                           closure::VerticallyImplicitVerticalDiffusivity,
                                           closure_fields, clock, model_fields, buoyancy)
+    explicit_vertical_flux_level(k, grid) || return zero(grid)
     disc = time_discretization(closure)
-    divergence = V⁻¹ᶠᶜᶜ(i, j, k, grid) *
-                 (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶠᶜᶠ, 𝒯_uz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
-    return ifelse(explicit_vertical_flux_level(k, grid), divergence, zero(grid))
+    return V⁻¹ᶠᶜᶜ(i, j, k, grid) *
+           (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶠᶜᶠ, 𝒯_uz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
 end
 
 @inline function AtmosphereModels.∂ⱼ_𝒯₂ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
                                           closure::VerticallyImplicitVerticalDiffusivity,
                                           closure_fields, clock, model_fields, buoyancy)
+    explicit_vertical_flux_level(k, grid) || return zero(grid)
     disc = time_discretization(closure)
-    divergence = V⁻¹ᶜᶠᶜ(i, j, k, grid) *
-                 (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶜᶠᶠ, 𝒯_vz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
-    return ifelse(explicit_vertical_flux_level(k, grid), divergence, zero(grid))
+    return V⁻¹ᶜᶠᶜ(i, j, k, grid) *
+           (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶜᶠᶠ, 𝒯_vz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
 end
 
 @inline AtmosphereModels.∂ⱼ_𝒯₃ⱼ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
@@ -247,10 +248,10 @@ end
 @inline function AtmosphereModels.∇_dot_Jᶜ(i, j, k, grid::VerticallyBoundedUnderlyingGrid, ρᵣ,
                                            closure::VerticallyImplicitVerticalDiffusivity,
                                            closure_fields, id, c, clock, model_fields, buoyancy)
+    explicit_vertical_flux_level(k, grid) || return zero(grid)
     disc = time_discretization(closure)
-    divergence = V⁻¹ᶜᶜᶜ(i, j, k, grid) *
-                 (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶜᶜᶠ, Jᶜz, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
-    return ifelse(explicit_vertical_flux_level(k, grid), divergence, zero(grid))
+    return V⁻¹ᶜᶜᶜ(i, j, k, grid) *
+           (zero(grid) + δzᵃᵃᶜ(i, j, k, grid, Az_qᶜᶜᶠ, Jᶜz, ρᵣ, disc, closure, closure_fields, id, c, clock, model_fields, buoyancy))
 end
 
 # The floating-point type of the grid's numbers inside a kernel. A grid whose eltype is a traced number type (a
