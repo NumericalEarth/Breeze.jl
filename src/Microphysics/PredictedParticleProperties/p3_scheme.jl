@@ -79,9 +79,9 @@ A channel then slows the others by a finite amount as soon as it acts at all. An
 below `tiny_mass_evaporation_threshold` in subsaturated air, a subnormal one included, reduces
 the evaporation of rain by `(1 + Δt εʳ) / (1 + Δt (εʳ + 1/τ))`, and the condensation rate
 changes by `(1 + Δt Σε) / (1 + Δt (Σε + ωᵃ))` where the droplet number crosses the activated
-number. See [`ExcessWeightedVaporDecay`](@ref).
+number. See [`ProportionalActivationSink`](@ref).
 """
-struct UniformVaporDecay end
+struct UniformActivationSink end
 
 """
 $(TYPEDEF)
@@ -97,7 +97,7 @@ activate for activation) and `sᵢ = clamp(xᵢ / x, 0, 1)`,
 Each rate is continuous where a channel starts to act (`xᵢ → 0`), no channel passes its own
 target (`Δt rᵢ ≤ xᵢ`), and together they do not carry the vapor past saturation
 (`Δt Σ rᵢ < x` where every `xᵢ ≤ x`). Where every channel sees the whole excess it is
-[`UniformVaporDecay`](@ref).
+[`UniformActivationSink`](@ref).
 
 It is an approximation of the backward-Euler step of the coupled system. For cloud with the
 coefficient `ε` and activation that adds the seed mass `y` at the rate `ωᵃ`, `∂ₜy = -ωᵃ y` and
@@ -108,32 +108,33 @@ relaxes,
 
 and the cloud rate here, `ε x / (1 + Δt (ε + ωᵃ y / x))`, agrees with it to first order in the
 share `y / x`. Activation itself is slowed by the whole coefficients of cloud that grows and of
-rain, as with [`UniformVaporDecay`](@ref). Under constant forcing `A` of the excess, the excess
-settles at `A / Σε` whether or not a trace activates; with `UniformVaporDecay` it settles at
+rain, as with [`UniformActivationSink`](@ref). Under constant forcing `A` of the excess, the excess
+settles at `A / Σε` whether or not a trace activates; with `UniformActivationSink` it settles at
 `(1 + Δt ωᵃ) A / Σε` as soon as anything activates.
 
 Where the stage leaves another cloud than the rate state holds, the cloud channel relaxes at
 the larger of their two coefficients wherever cloud grows, so that the coefficient does not
 change by a finite amount where activation starts (`stage_cloud_relaxes`).
 """
-struct ExcessWeightedVaporDecay end
+struct ProportionalActivationSink end
 
 """
 $(TYPEDEF)
 
-How the kernel treats switches that round-off can flip. `vapor_decay` is
-[`ExcessWeightedVaporDecay`](@ref), the default where the scheme activates aerosol, or
-[`UniformVaporDecay`](@ref), the default where it does not.
+How the kernel treats switches that round-off can flip. `activation_vapor_sink` is
+[`ProportionalActivationSink`](@ref), the default where the scheme activates aerosol, or
+[`UniformActivationSink`](@ref), the default where it does not.
 """
 struct P3Conditioning{V}
-    vapor_decay :: V
+    activation_vapor_sink :: V
 end
 
-P3Conditioning(; aerosol = nothing, vapor_decay = default_vapor_decay(aerosol)) = P3Conditioning(vapor_decay)
+P3Conditioning(; aerosol = nothing, activation_vapor_sink = default_activation_vapor_sink(aerosol)) =
+    P3Conditioning(activation_vapor_sink)
 
 # Without activation the droplet number is prescribed, and the original form is kept
-default_vapor_decay(::Nothing) = UniformVaporDecay()
-default_vapor_decay(aerosol) = ExcessWeightedVaporDecay()
+default_activation_vapor_sink(::Nothing) = UniformActivationSink()
+default_activation_vapor_sink(aerosol) = ProportionalActivationSink()
 
 # With the default conditioning
 PredictedParticlePropertiesMicrophysics(minimum_mass_fraction, minimum_number_per_unit_mass, ice, rain, cloud,
@@ -238,11 +239,11 @@ Optional fields are allocated and advected only when enabled.
   `nothing` (default) is an open surface: the diagnosed fall speed is retained at the
   bottom face, so all sedimenting species leave the domain. `ImpenetrableBoundaryCondition()`
   zeroes the fall speed there instead, so precipitation accumulates in the lowest cell.
-- `vapor_decay`: How cloud, rain and droplet activation slow one another in the implicit
-  relaxation of the liquid vapor exchange. `ExcessWeightedVaporDecay()`, the default with aerosol
+- `activation_vapor_sink`: How cloud, rain and droplet activation slow one another in the implicit
+  relaxation of the liquid vapor exchange. `ProportionalActivationSink()`, the default with aerosol
   activation, is continuous where a channel starts to act, so that a trace of cloud, or a droplet
   number at the activated number, does not change the other rates by a finite amount.
-  `UniformVaporDecay()`, the default with prescribed droplet number, is the original form.
+  `UniformActivationSink()`, the default with prescribed droplet number, is the original form.
 - `fastmath`: Compile the P3 tendency kernel in fast-math mode (`false` by default); see
   "Fast-math tendency kernel" below.
 - `arithmetic`: Arithmetic of the P3 tendency kernel. `IEEEArithmetic()` (default) is IEEE-compliant;
@@ -375,7 +376,7 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                                                  liquid_fraction = PrognosticLiquidFraction(),
                                                  warm_rain_scheme = KhairoutdinovKogan2000(),
                                                  condensation = GridMeanCondensation(),
-                                                 vapor_decay = default_vapor_decay(aerosol),
+                                                 activation_vapor_sink = default_activation_vapor_sink(aerosol),
                                                  fastmath = false,
                                                  arithmetic = fastmath ? FastArithmetic() : IEEEArithmetic())
     condensation = validate_p3_condensation(condensation)
@@ -389,7 +390,7 @@ function PredictedParticlePropertiesMicrophysics(FT::DataType = Oceananigans.def
                               precipitation_boundary_condition,
                               negative_moisture_correction,
                               aerosol, cloud, rain, process_rates, warm_rain_scheme, condensation,
-                              conditioning = P3Conditioning(; vapor_decay),
+                              conditioning = P3Conditioning(; activation_vapor_sink),
                               arithmetic)
 end
 

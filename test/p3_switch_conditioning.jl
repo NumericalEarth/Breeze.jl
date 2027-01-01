@@ -61,12 +61,12 @@ end
 @testset "Vapor decay of the implicit liquid relaxation [$FT]" for FT in (Float32, Float64)
     constants = ThermodynamicConstants(FT)
     aerosol = AerosolActivation(AerosolMode(FT))
-    original = PredictedParticlePropertiesMicrophysics(FT; aerosol, vapor_decay = PPP.UniformVaporDecay())
+    original = PredictedParticlePropertiesMicrophysics(FT; aerosol, activation_vapor_sink = PPP.UniformActivationSink())
     weighted = PredictedParticlePropertiesMicrophysics(FT; aerosol)
-    @test original.conditioning.vapor_decay isa PPP.UniformVaporDecay
+    @test original.conditioning.activation_vapor_sink isa PPP.UniformActivationSink
     # The default with activation is the weighted decay; with a prescribed droplet number, the original form
-    @test weighted.conditioning.vapor_decay isa PPP.ExcessWeightedVaporDecay
-    @test PredictedParticlePropertiesMicrophysics(FT).conditioning.vapor_decay isa PPP.UniformVaporDecay
+    @test weighted.conditioning.activation_vapor_sink isa PPP.ProportionalActivationSink
+    @test PredictedParticlePropertiesMicrophysics(FT).conditioning.activation_vapor_sink isa PPP.UniformActivationSink
 
     @testset "A trace of cloud does not change the evaporation of rain" begin
         evaporation(p3, qᶜˡ) = single_cell_rates(p3, constants; T = 290, S = -0.3, qʳ = 1e-3, qᶜˡ,
@@ -144,14 +144,14 @@ end
 # cloud with the constant coefficient `ε`, and the seed mass `y` of the droplets still to
 # activate is added with the coefficient `ω`, ∂ₜy = -ω y and ∂ₜx = A - ε x - ω y. The rates are
 # built from `liquid_relaxation_decays` as `implicit_liquid_vapor_rates` builds them.
-function linear_stage_rates(vapor_decay, ε, ω, Δt, x, y)
+function linear_stage_rates(activation_vapor_sink, ε, ω, Δt, x, y)
     ωᵃ = ifelse(y > 0, ω, zero(ω))
-    decay = PPP.liquid_relaxation_decays(vapor_decay, Δt, ε, zero(ε), ωᵃ, x, x, y)
+    decay = PPP.liquid_relaxation_decays(activation_vapor_sink, Δt, ε, zero(ε), ωᵃ, x, x, y)
     return (; condensation = ε * x / decay.cloud, activation = ωᵃ * y / decay.activation)
 end
 
 # The backward-Euler step of that system, which takes the uptake of activation out of the
-# excess that the cloud relaxes: the form that `ExcessWeightedVaporDecay` approximates.
+# excess that the cloud relaxes: the form that `ProportionalActivationSink` approximates.
 function linear_stage_rates(::Val{:backward_euler}, ε, ω, Δt, x, y)
     activation = ω * y / (1 + Δt * ω)
     return (; condensation = ε * max(0, x - Δt * activation) / (1 + Δt * ε), activation)
@@ -166,9 +166,9 @@ end
 @testset "Parcel checks of the vapor decay [$FT]" for FT in (Float32, Float64)
     constants = ThermodynamicConstants(FT)
     aerosol = AerosolActivation(AerosolMode(FT))
-    original = PredictedParticlePropertiesMicrophysics(FT; aerosol, vapor_decay = PPP.UniformVaporDecay())
+    original = PredictedParticlePropertiesMicrophysics(FT; aerosol, activation_vapor_sink = PPP.UniformActivationSink())
     weighted = PredictedParticlePropertiesMicrophysics(FT; aerosol)
-    uniform_decay, weighted_decay = PPP.UniformVaporDecay(), PPP.ExcessWeightedVaporDecay()
+    uniform_decay, weighted_decay = PPP.UniformActivationSink(), PPP.ProportionalActivationSink()
     ω = FT(1 / aerosol.activation_timescale)
 
     @testset "Steady excess under constant forcing, linear model" begin
@@ -176,11 +176,11 @@ end
         # activated number leaves a seed mass `y` of round-off to activate, which must not change that.
         for ε in FT.((0.4, 1.15)), Δt in FT.((0.5, 1.17, 5)), y in (eps(FT) * FT(1e-9), zero(FT))
             A = FT(1e-6)
-            function steady_excess(vapor_decay)
+            function steady_excess(activation_vapor_sink)
                 x⁺ = A / ε
                 for _ in 1:2000
                     x = x⁺ + A * Δt
-                    rates = linear_stage_rates(vapor_decay, ε, ω, Δt, x, y)
+                    rates = linear_stage_rates(activation_vapor_sink, ε, ω, Δt, x, y)
                     x⁺ = x - Δt * (rates.condensation + rates.activation)
                 end
                 return x⁺ / (A / ε)

@@ -2992,8 +2992,8 @@ interval that need not match that timescale:
   activate and not the whole excess, so it slows cloud and rain in proportion to the share
   ``s^a`` of the excess that this seed mass is: the decay of the cloud channel is
   ``1 + Δt (ε^l + ε^r + ω^a s^a)``, which is continuous where the droplet number crosses the
-  activated number (`ExcessWeightedVaporDecay`, the default with aerosol activation). The
-  original form, `UniformVaporDecay`, adds the whole ``ω^a`` as soon as any droplet activates.
+  activated number (`ProportionalActivationSink`, the default with aerosol activation). The
+  original form, `UniformActivationSink`, adds the whole ``ω^a`` as soon as any droplet activates.
   Each update is a convex combination of what the stage leaves of the cloud and a
   non-negative target, applied as the tendency ``(c^+ - c̃) / Δt``, so it neither
   overshoots the target nor depends on `sink_limiting_timescale`, and it reduces to
