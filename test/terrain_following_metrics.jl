@@ -9,7 +9,7 @@ using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs,
                                     sponge_slow_tendency, materialize_sponge
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.Grids: rnode, xnode, znode
+using Oceananigans.Grids: rnode, xnode, znode, XDirection, YDirection
 using Oceananigans.Operators: divᶜᶜᶜ
 using Test
 
@@ -33,6 +33,8 @@ using Test
 
         # Check that metrics are returned
         @test metrics isa TerrainMetrics
+        @test occursin("SlopeOutsideInterpolation", summary(metrics))
+        @test occursin(r"terrain_discretization: .*SlopeOutsideInterpolation", sprint(show, metrics))
 
         # Check z_top
         @test metrics.z_top ≈ Lz
@@ -80,6 +82,23 @@ using Test
             analytical_slope = -2 * x / a^2 * h₀ * exp(-x^2 / a^2)
             @test metrics.∂x_h[i, 1, 1] ≈ analytical_slope rtol=0.05 atol=1e-4
         end
+    end
+
+    @testset "TwoLevelDecay smoothing is the same for x and y slices" begin
+        z() = TerrainFollowingVerticalDiscretization(collect(range(0, 5000, length=9));
+                                                     formulation = TwoLevelDecay(large_scale_height = 4000,
+                                                                                 small_scale_height = 1000))
+        h(ξ) = 300 * exp(-ξ^2 / 800^2)
+        slice = (size = (16, 8), halo = (4, 4))
+        x_slice = RectilinearGrid(default_arch; slice..., x = (-4000, 4000), z = z(), topology = (Periodic, Flat, Bounded))
+        y_slice = RectilinearGrid(default_arch; slice..., y = (-4000, 4000), z = z(), topology = (Flat, Periodic, Bounded))
+        materialize_terrain!(x_slice, h)
+        materialize_terrain!(y_slice, h)
+        x_parts = x_slice.z.formulation
+        y_parts = y_slice.z.formulation
+        @test maximum(parent(x_parts.h₂)) > 1
+        @test vec(Array(parent(y_parts.h₁))) ≈ vec(Array(parent(x_parts.h₁)))
+        @test vec(Array(parent(y_parts.h₂))) ≈ vec(Array(parent(x_parts.h₂)))
     end
 
     @testset "TwoLevelDecay smoothing separates y-dependent terrain" begin
@@ -151,12 +170,11 @@ using Test
         model_default = AtmosphereModel(grid;
             dynamics=CompressibleDynamics(ExplicitTimeStepping()))
         @test model_default.dynamics.terrain_metrics isa TerrainMetrics
-        @test model_default.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeOutsideInterpolation
+        @test model_default.dynamics.terrain_metrics.terrain_discretization isa SlopeOutsideInterpolation
 
-        # Override via slope_stencil kwarg
         model_inside = AtmosphereModel(grid;
-            dynamics=CompressibleDynamics(ExplicitTimeStepping(); slope_stencil = SlopeInsideInterpolation()))
-        @test model_inside.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeInsideInterpolation
+            dynamics=CompressibleDynamics(ExplicitTimeStepping(); terrain_discretization = SlopeInsideInterpolation()))
+        @test model_inside.dynamics.terrain_metrics.terrain_discretization isa SlopeInsideInterpolation
 
         # Escape hatch: pass a pre-built TerrainMetrics; it should pass through verbatim
         pre_built = build_terrain_metrics(grid, SlopeInsideInterpolation())
@@ -318,7 +336,7 @@ using Test
                                    topology=(Periodic, Flat, Bounded))
             materialize_terrain!(grid, h)
             dynamics = CompressibleDynamics(ExplicitTimeStepping();
-                                            slope_stencil = stencil,
+                                            terrain_discretization = stencil,
                                             reference_state = nothing)
             model = AtmosphereModel(grid; dynamics)
 
@@ -358,7 +376,7 @@ using Test
             h(x) = 200 * exp(-x^2 / 2000^2)
             materialize_terrain!(grid, h)
             dynamics = CompressibleDynamics(ExplicitTimeStepping();
-                                            slope_stencil = SlopeInsideInterpolation(),
+                                            terrain_discretization = SlopeInsideInterpolation(),
                                             reference_state = nothing)
             model = AtmosphereModel(grid; dynamics)
 
@@ -734,4 +752,257 @@ using Test
     end
 
 end
+end
+
+using Breeze.CompressibleEquations: AdjointPressureFlux
+using Breeze.CompressibleEquations: adjoint_mass_flux, terrain_center, terrain_left, terrain_right,
+                                    skip_edge, pressure_weights,
+                                    pressure_coupling, wall_coefficient, wall_depth, ground_extrapolation
+using Breeze.AtmosphereModels: y_pressure_gradient
+using Oceananigans.Operators: Vᶜᶜᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Azᶜᶜᶠ, ∂zᶜᶜᶠ
+using Oceananigans.TimeSteppers: update_state!
+using LinearAlgebra: Diagonal, dot
+
+# The transpose of the pressure reconstruction gathered edge by edge, straight from the geometry:
+# the reference for the factored, cached `adjoint_mass_flux`.
+function geometric_edge_flux(i, j, k, grid, u, axis, right)
+    skip_edge(i, j, grid, axis) && return zero(grid)
+    k == 1 && return wall_coefficient(i, j, grid, axis) * @inbounds(u[i, j, 1])
+    l, m = terrain_left(i, j, grid, axis)
+    ci, cj = right ? (l, m) : (i, j)
+    # Gather the transpose of the pressure reconstruction. Only the first
+    # and last rows can use a secant outside their two adjacent interfaces.
+    flux = zero(grid)
+    first_row = ifelse(k == 3, 1, k-1)
+    last_row = ifelse(k == grid.Nz-1, grid.Nz, k)
+    for r in first_row:last_row
+        f, lower, upper = pressure_weights(ci, cj, r, grid)
+        weight = ifelse(k == f, lower, upper)
+        @inbounds flux += pressure_coupling(i, j, r, grid, axis) * weight * u[i, j, r]
+    end
+    # The projected pressure force already includes the extrapolated
+    # vertical force at the wall. Remove that contribution from the dual
+    # interior flux using the same half volume and native vertical metric.
+    if k <= 3
+        weight = grid.Nz == 2 ? one(grid) : ground_extrapolation(ci, cj, grid, k == 2, k == 3)
+        response = ∂zᶜᶜᶠ(ci, cj, k, grid, terrain_center)
+        wall = wall_coefficient(i, j, grid, axis) * wall_depth(ci, cj, grid)
+        @inbounds flux -= wall * weight * response * u[i, j, 1]
+    end
+    return flux
+end
+
+function geometric_mass_flux(i, j, k, grid, u, v)
+    flux = 0.0
+    for (axis, momentum) in ((XDirection(), u), (YDirection(), v))
+        ip, jp = terrain_right(i, j, grid, axis)
+        flux += geometric_edge_flux(i, j, k, grid, momentum, axis, false)
+        flux += geometric_edge_flux(ip, jp, k, grid, momentum, axis, true)
+    end
+    distance = k == 1 ? 1 : terrain_center(i, j, k, grid) - terrain_center(i, j, k-1, grid)
+    return flux / (Azᶜᶜᶠ(i, j, k, grid) * distance)
+end
+
+@testset "AdjointPressureFlux pressure work and surface constraint" begin
+    # Independently assemble the dense ground map R on a small, doubly periodic
+    # domain. Unequal layer thicknesses and a diagonal ridge exercise both axes.
+    nx, ny, nz = 9, 8, 6
+    z = TerrainFollowingVerticalDiscretization([0., 80., 180., 300., 440., 600., 780.]; formulation=LinearDecay())
+    grid = RectilinearGrid(CPU(); size=(nx, ny, nz), x=(0., 900.), y=(0., 800.), z)
+    h(x, y) = 60 + 25sinpi(4x/900 + 2y/800) + 10cospi(6y/800)
+    materialize_terrain!(grid, h)
+    constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
+    dynamics = CompressibleDynamics(ExplicitTimeStepping(); reference_state=nothing,
+                                    terrain_discretization=AdjointPressureFlux())
+    m = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, advection=Centered(order=2))
+    d = m.dynamics
+    G = m.timestepper.Gⁿ
+    # Save the live mass tendency for a nontrivial velocity field.
+    u(x, y, z) = cospi(8x/900 + z/200) * cospi(4y/800)
+    v(x, y, z) = sinpi(4x/900 + 6y/800 - z/300)
+    w(x, y, z) = sinpi(2x/900 + 4y/800 + z/100)
+    set!(m; ρ=1, θ=300, u, v, w, enforce_mass_conservation=false)
+    update_state!(m)
+    # Check the cached transpose against the geometric reconstruction on every
+    # face, including the one-sided rows at the ground and the lid.
+    geometry = d.terrain_metrics.terrain_discretization.workspace.geometry
+    for k in 1:nz, j in 1:ny, i in 1:nx
+        expected = geometric_mass_flux(i, j, k, grid, m.momentum.ρu, m.momentum.ρv)
+        actual = adjoint_mass_flux(i, j, k, grid, m.momentum.ρu, m.momentum.ρv, geometry)
+        @test actual ≈ expected rtol=2e-13 atol=1e-13
+    end
+    U, V, W = map(f -> Array(interior(f)), m.momentum)
+    D = Array(interior(G.ρᵈ))
+    @test iszero(maximum(abs, interior(d.contravariant_vertical_momentum)[:, :, 1]))
+    cell = [Vᶜᶜᶜ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz]
+    xvol = [Vᶠᶜᶜ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz]
+    yvol = [Vᶜᶠᶜ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz]
+    zvol = [Vᶜᶜᶠ(i, j, k, grid) for i=1:nx, j=1:ny, k=1:nz+1]
+    zvol[:, :, 1] .= cell[:, :, 1] ./ 2
+    @test abs(dot(D, cell)) ≤ 1e-13 * sum(abs, D .* cell)
+
+    n = nx * ny
+    index = LinearIndices((nx, ny))
+    R = zeros(n, 2n)
+    H = [h(100i-50, 100j-50) for i=1:nx, j=1:ny]
+    for j in 1:ny, i in 1:nx
+        a = index[i, j]
+        b = index[mod1(i-1, nx), j]
+        c = index[i, mod1(j-1, ny)]
+        R[a, a] = R[b, a] = (H[a] - H[b]) / 200
+        R[a, n+a] = R[c, n+a] = (H[a] - H[c]) / 200
+    end
+    bottom(A, B) = vcat(vec(A[:, :, 1]), vec(B[:, :, 1]))
+    @test R * bottom(U, V) ≈ vec(W[:, :, 1]) atol=1e-13
+
+    # The physical gradient must annihilate geometric height before projection.
+    set!(d.pressure, (x, y, z) -> z)
+    fill_halo_regions!(d.pressure)
+    positions = CartesianIndices((nx, ny, nz))
+    for gradient in (x_pressure_gradient, y_pressure_gradient)
+        @test maximum(I -> abs(gradient(Tuple(I)..., grid, d)), positions) < 1e-13
+    end
+
+    # A horizontally varying signal superposed on a quadratic in physical
+    # height must retain its flat-grid pressure difference, including both
+    # one-sided stencils. This also rules out returning zero for every edge.
+    signal(x, y) = 15sinpi(4x/900 + 2y/800)
+    set!(d.pressure, (x, y, z) -> signal(x, y) + z * (1 + z / 780))
+    fill_halo_regions!(d.pressure)
+    for (gradient, dx, dy) in ((x_pressure_gradient, 100, 0), (y_pressure_gradient, 0, 100))
+        error = maximum(positions) do I
+            i, j, k = Tuple(I)
+            x, y = 100i - 50, 100j - 50
+            expected = (signal(x, y) - signal(x - dx, y - dy)) / 100
+            abs(gradient(i, j, k, grid, d) - expected)
+        end
+        @test error < 1e-13
+    end
+
+    # Apply a general pressure with zero wind. This isolates the pressure term
+    # in the model's projected momentum tendency, independently of transport.
+    ρ(x, y, z) = 1 + 0.01sinpi(6x/900 + 2y/800 + z/140) + 0.02cospi(4y/800 - z/320)
+    set!(m; ρ, θ=300, u=0, v=0, w=0, enforce_mass_conservation=false)
+    update_state!(m)
+    p = Array(interior(d.pressure))
+    Gu, Gv, Gw = (Array(interior(f)) for f in (G.ρu, G.ρv, G.ρw))
+    unprojected = [-grad(i, j, 1, grid, d) for i=1:nx, j=1:ny, grad in (x_pressure_gradient, y_pressure_gradient)]
+    gb = vec(Gw[:, :, 2] .+ (80/100) .* (Gw[:, :, 2] .- Gw[:, :, 3]))
+    M = Diagonal(bottom(xvol, yvol))
+    B = Diagonal(vec(zvol[:, :, 1]))
+    direct = (M + R' * B * R) \ (M * vec(unprojected) + R' * B * gb)
+    @test bottom(Gu, Gv) ≈ direct rtol=2e-13
+    Gw[:, :, 1] .= reshape(R * bottom(Gu, Gv), nx, ny)
+    pressure_work = dot(D .* cell, p .- sum(p)/length(p))
+    horizontal = dot(U .* xvol, Gu) + dot(V .* yvol, Gv)
+    vertical = dot(W .* zvol, Gw)
+    scale = sum(abs, (pressure_work, horizontal, vertical))
+    @test abs(pressure_work + horizontal + vertical) < 1e-12 * scale
+end
+
+using Breeze.CompressibleEquations: adjoint_geometry, formed_pressure_gradient, geometry_form, edge_area, edge_volume,
+                                    PointwiseGeometry, SeparableGeometry, LevelProduct
+using Oceananigans.Grids: topology
+
+function separable_test_grid(FT, kind, formulation)
+    Nx, Ny, Nz = 7, 6, 8
+    Lz = 3000
+    z = TerrainFollowingVerticalDiscretization(FT[Lz * (0.2 * (k / Nz) + 0.8 * (k / Nz)^2.2)
+                                                 for k in 0:Nz]; formulation)
+    if kind === :sphere
+        grid = LatitudeLongitudeGrid(CPU(), FT; size=(Nx, Ny, Nz), halo=(5, 5, 5),
+                                     longitude=(-0.07, 0.07), latitude=(29.94, 30.06), z,
+                                     topology=(Bounded, Bounded, Bounded))
+        materialize_terrain!(grid, (λ, φ) -> 400 * (1 + sinpi(λ / 0.07) * cospi((φ - 30) / 0.03)) +
+                                           900 * exp(-((λ - 0.02)^2 + (φ - 30.01)^2) / 0.03^2))
+    else
+        T = kind === :periodic ? Periodic : Bounded
+        grid = RectilinearGrid(CPU(), FT; size=(Nx, Ny, Nz), halo=(5, 5, 5), x=(0, 14000),
+                               y=(0, 12000), z, topology=(T, T, Bounded))
+        materialize_terrain!(grid, (x, y) -> 400 * (1 + sinpi(x / 7000) * cospi(y / 3000)) +
+                                           900 * exp(-((x - 5600)^2 + (y - 6600)^2) / 2100^2))
+    end
+    return grid
+end
+
+@testset "AdjointPressureFlux separable geometry under LinearDecay [$FT, $kind]" for FT in (Float64, Float32),
+        kind in (:periodic, :bounded, :sphere)
+    grid = separable_test_grid(FT, kind, LinearDecay())
+    Nx, Ny, Nz = size(grid)
+    @test geometry_form(grid) isa SeparableGeometry
+    two_level_decay = TwoLevelDecay(large_scale_height=1500, small_scale_height=500)
+    @test geometry_form(separable_test_grid(FT, kind, two_level_decay)) isa PointwiseGeometry
+
+    # Under LinearDecay the model stores factors: no array of grid points for the weights and couplings
+    points = adjoint_geometry(grid, PointwiseGeometry())
+    factors = adjoint_geometry(grid)
+    @test all(w -> w isa LevelProduct, (factors.row_below, factors.row_above, factors.ground_row, factors.lid_row,
+                                       factors.x_coupling.levels, factors.y_coupling.levels))
+    @test all(w -> ndims(w) == 3 && size(w, 3) > Nz, (points.row_below, points.row_above,
+                                                       points.x_coupling.levels, points.y_coupling.levels))
+    @test factors.wall == points.wall && factors.x_coupling.wall == points.x_coupling.wall &&
+          factors.y_coupling.wall == points.y_coupling.wall
+
+    # The weights of grid points take differences of heights, which cancel digits in proportion to
+    # the height over the difference. The factors do not, so the two agree to that rounding.
+    spacing = minimum(k -> rnode(k+1, grid, Face()) - rnode(k, grid, Face()), 1:Nz)
+    tolerance = 8 * eps(FT) * grid.Lz / spacing
+    @test tolerance < 2e-4
+    ends = (topology(grid, 1) === Bounded, topology(grid, 2) === Bounded)
+    for (pointwise, separable, extra, levels) in ((points.row_below, factors.row_below, (0, 0), 1:Nz),
+                                                  (points.row_above, factors.row_above, (0, 0), 1:Nz),
+                                      (points.ground_row, factors.ground_row, (0, 0), 1:1),
+                                      (points.lid_row, factors.lid_row, (0, 0), 1:1),
+                                      (points.x_coupling.levels, factors.x_coupling.levels, (ends[1], 0), 1:Nz),
+                                      (points.y_coupling.levels, factors.y_coupling.levels, (0, ends[2]), 1:Nz))
+        a = [pointwise[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
+        b = [separable[i, j, k] for i in 1:Nx+extra[1], j in 1:Ny+extra[2], k in levels]
+        @test maximum(abs, a) > 0
+        @test maximum(abs, a .- b) ≤ tolerance * maximum(abs, a)
+    end
+
+    # The terrain flux and the pressure gradient in the two forms
+    u, v, p = XFaceField(grid), YFaceField(grid), CenterField(grid)
+    set!(u, (x, y, z) -> cospi(x + z / 700) * sinpi(3y + 0.2))
+    set!(v, (x, y, z) -> sinpi(2x - z / 900) + cospi(5y))
+    set!(p, (x, y, z) -> 1e5 * exp(-z / 8000) + 30 * sinpi(4x + z / 500) * cospi(3y))
+    fill_halo_regions!((u, v, p))
+    flux(geometry) = [adjoint_mass_flux(i, j, k, grid, u.data, v.data, geometry) for i in 1:Nx, j in 1:Ny, k in 1:Nz]
+    @test maximum(abs, flux(points) .- flux(factors)) ≤ tolerance * maximum(abs, flux(points))
+    value(i, j, k, grid, p) = @inbounds p[i, j, k]
+    for axis in (XDirection(), YDirection())
+        gradient(form) = [formed_pressure_gradient(i, j, k, grid, form, axis, nothing, value, p.data)
+                          for i in 1:Nx, j in 1:Ny, k in 1:Nz]
+        pointwise, separable = gradient(PointwiseGeometry()), gradient(SeparableGeometry())
+        # The terrain correction is the gradient less the difference along the level
+        level = [skip_edge(i, j, grid, axis) ? zero(FT) :
+                 edge_area(i, j, k, grid, axis) * (p[i, j, k] - p[terrain_left(i, j, grid, axis)..., k]) /
+                 edge_volume(i, j, k, grid, axis)
+                 for i in 1:Nx, j in 1:Ny, k in 1:Nz]
+        @test maximum(abs, pointwise .- level) > 0
+        @test maximum(abs, pointwise .- separable) ≤ tolerance * maximum(abs, pointwise .- level)
+    end
+
+    # The transpose with the factors, for the secant rows (the wall rows are those of the ground
+    # constraint, tested above): Σ u V Gₕ(p) + Σ Az ρŵ(u) δz p = 0 over the terrain parts
+    rows = merge(factors, (; wall = map(zero, factors.wall)))
+    work = transport = magnitude = 0.0
+    for k in 1:Nz, j in 1:Ny, i in 1:Nx
+        for (axis, momentum) in ((XDirection(), u), (YDirection(), v))
+            skip_edge(i, j, grid, axis) && continue
+            l, m = terrain_left(i, j, grid, axis)
+            G = Float64(formed_pressure_gradient(i, j, k, grid, SeparableGeometry(), axis, nothing, value, p.data))
+            G -= Float64(edge_area(i, j, k, grid, axis)) * (Float64(p[i, j, k]) - Float64(p[l, m, k])) /
+                 Float64(edge_volume(i, j, k, grid, axis))
+            term = Float64(momentum[i, j, k]) * Float64(edge_volume(i, j, k, grid, axis)) * G
+            work += term
+            magnitude += abs(term)
+        end
+        if k > 1
+            B = Float64(adjoint_mass_flux(i, j, k, grid, u.data, v.data, rows))
+            transport += B * Float64(Azᶜᶜᶠ(i, j, k, grid)) * (Float64(p[i, j, k]) - Float64(p[i, j, k-1]))
+        end
+    end
+    @test magnitude > 0
+    @test abs(work + transport) ≤ 100 * eps(FT) * magnitude
 end

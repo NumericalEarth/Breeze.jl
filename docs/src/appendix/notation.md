@@ -53,6 +53,7 @@ The following table also uses a few conventions that suffuse the source code and
 | ``\boldsymbol{ρu} = (ρu, ρv, ρw)``  | `ρu, ρv, ρw` | `AM.momentum`                 | Momentum components; coupling-density-weighted (``ρᵈ \boldsymbol{u}`` compressible, ``ρᵣ \boldsymbol{u}`` anelastic) |
 | ``\tilde{w}``                  | `w̃`    | `AM.dynamics.contravariant_vertical_velocity` | Contravariant vertical velocity (grid-relative, normal to ``r``-surfaces) |
 | ``\rho \tilde{w}``             | `ρw̃`   | `AM.dynamics.contravariant_vertical_momentum` | Contravariant vertical momentum                                          |
+| ``\rho \hat{w}``               | `ρŵ`   |                                   | Terrain momentum flux ``(∂z/∂x)_ζ ρu + (∂z/∂y)_ζ ρv``: what the horizontal momentum carries through the ``r``-surfaces, ``\rho \tilde{w} = \rho w - \rho \hat{w}`` |
 | ``r``                          | `r`    | `rnode(i, j, k, grid, ℓz)`          | Reference (computational) vertical coordinate of a terrain-following grid; the physical height is ``z(x, y, r)`` (`znode`), matching Oceananigans' `r`/`z` convention |
 | ``s``                               | `s`    | `static_energy(model)`              | (Liquid-ice) moist static energy, ``s = cᵖᵐ T + g z - ℒˡ₀ qˡ - ℒⁱ₀ qⁱ``; ``e`` is reserved for turbulent kinetic energy |
 | ``ρ s``                             | `ρs`   | `static_energy_density(model)`      | Static energy density, the prognostic thermodynamic variable of `StaticEnergyFormulation` |

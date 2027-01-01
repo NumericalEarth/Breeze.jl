@@ -5,9 +5,11 @@ using Breeze.AtmosphereModels: dynamics_mass_fractionᶜᶜᶠ, transport_veloci
 
 using CUDA: @allowscalar
 
-using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!, compute_acoustic_substeps, compute_contravariant_velocity!, freeze_linearization_state!, δpᴸ, terrain_horizontal_linearized_pressure_gradient_correction, terrain_slope_x_ccf, terrain_slope_y_ccf, vertical_pressure_force′
-using Breeze.CompressibleEquations: store_perturbation_pressure_gradients!, stored_horizontal_linearized_pressure_gradient_correction
-using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′, dry_mass_weightedᶠᶜᶜ, dry_mass_weightedᶜᶠᶜ,
+using Breeze.CompressibleEquations: acoustic_recovered_vertical_momentum, assemble_slow_vertical_momentum_tendency!,
+                                    compute_acoustic_substeps, compute_contravariant_velocity!,
+                                    freeze_linearization_state!, δpᴸ, terrain_slope_x_ccf, terrain_slope_y_ccf,
+                                    vertical_pressure_force′
+using Breeze.CompressibleEquations: dρθ′, ∇ˣp′, ∇ʸp′,
                                     terrain_x_linearized_pressure_gradient, terrain_y_linearized_pressure_gradient,
                                     ∂xTᶠᶜᶜ, ∂yTᶜᶠᶜ, ∂zTᶜᶜᶠ, ℑzTᵃᵃᶠ, ℑxTᶜᵃᵃ, ℑyTᵃᶜᵃ
 using Breeze.TerrainFollowingDiscretization: ℑzEᵃᵃᶜ
@@ -34,7 +36,7 @@ const six_substeps_cfl = 0.005
 
 @allowscalar begin
 @testset "TerrainFollowing split-explicit dynamics" begin
-    @testset "Terrain acoustic recovery cancels the stage-base horizontal momenta" begin
+    @testset "Terrain acoustic recovery adds the terrain flux at the ground face alone" begin
         Nx, Ny, Nz = 8, 8, 6
         Lx, Ly, Lz = 10000.0, 10000.0, 5000.0
 
@@ -54,24 +56,27 @@ const six_substeps_cfl = 0.005
         model = AtmosphereModel(grid; dynamics)
 
         ρwᴸ_ccf = 3
-        ρu′, ρv′, ρw̃′ = XFaceField(grid), YFaceField(grid), ZFaceField(grid)
+        ρu′, ρv′, ρw′ = XFaceField(grid), YFaceField(grid), ZFaceField(grid)
         set!(ρu′, 1)
         set!(ρv′, 2)
-        set!(ρw̃′, 4)
+        set!(ρw′, 4)
 
-        # An interior point on a slope: the ℑ stencils span i:i+1, j:j+1, k-1:k, which stays
-        # off the halos that `set!(::Field, ::Number)` leaves at zero.
-        i, j, k = 3, 3, 3
-        slope_x = terrain_slope_x_ccf(i, j, k, grid)
-        slope_y = terrain_slope_y_ccf(i, j, k, grid)
+        # A column on a slope: the ℑ stencils span i:i+1, j:j+1, which stays off the halos that
+        # `set!(::Field, ::Number)` leaves at zero.
+        i, j = 3, 3
+        recovered(k) = acoustic_recovered_vertical_momentum(i, j, k, grid, model.dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+
+        # An interior face holds the Cartesian perturbation: ρw = ρwᴸ + ρw′
+        @test terrain_slope_x_ccf(i, j, 3, grid) != 0
+        @test terrain_slope_y_ccf(i, j, 3, grid) != 0
+        @test recovered(3) == ρwᴸ_ccf + 4
+
+        # The ground face takes the flow along the ground: ρw = ρwᴸ + ρw′ + slopeₓ ℑρu′ + slopeᵧ ℑρv′
+        slope_x = terrain_slope_x_ccf(i, j, 1, grid)
+        slope_y = terrain_slope_y_ccf(i, j, 1, grid)
         @test slope_x != 0
         @test slope_y != 0
-
-        # ρw = ρwᴸ + ρw̃′ + slopeₓ ℑρu′ + slopeᵧ ℑρv′, the stage-base horizontal momenta
-        # having cancelled against those buried in ρw̃ᴸ.
-        recovered = acoustic_recovered_vertical_momentum(i, j, k, grid, model.dynamics,
-                                                         ρwᴸ_ccf, ρu′, ρv′, ρw̃′)
-        @test recovered ≈ ρwᴸ_ccf + 4 + slope_x * 1 + slope_y * 2
+        @test recovered(1) ≈ ρwᴸ_ccf + ρw′[i, j, 1] + slope_x * 1 + slope_y * 2
     end
 
     @testset "Split-explicit zero terrain matches height coordinates" begin
@@ -380,7 +385,7 @@ const six_substeps_cfl = 0.005
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(acoustic_cfl=0.5,
                                                                         sponge=UpperSponge(damping_rate=0.1,
                                                                                            depth=Lz/3));
-                                        slope_stencil = SlopeInsideInterpolation(),
+                                        terrain_discretization = SlopeInsideInterpolation(),
                                         reference_potential_temperature=θ_of_z,
                                         base_pressure=p₀,
                                         standard_pressure=pˢᵗ)
@@ -454,7 +459,7 @@ const six_substeps_cfl = 0.005
         damping = ThermalDivergenceDamping(coefficient=0.05, damp_vertical=true)
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=4,
                                                                         damping=damping);
-                                        slope_stencil = SlopeInsideInterpolation(),
+                                        terrain_discretization = SlopeInsideInterpolation(),
                                         reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model,
@@ -490,7 +495,7 @@ const six_substeps_cfl = 0.005
         materialize_terrain!(grid, x -> 100 * exp(-x^2 / 2000^2))
 
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
-                                        slope_stencil = SlopeInsideInterpolation(),
+                                        terrain_discretization = SlopeInsideInterpolation(),
                                         reference_potential_temperature=300)
         model = AtmosphereModel(grid; dynamics)
         set!(model,
@@ -499,17 +504,17 @@ const six_substeps_cfl = 0.005
              u=(x, z) -> 0.1 * sin(2π * x / Lx),
              w=0)
 
-        @test model.dynamics.terrain_metrics.pressure_gradient_stencil isa SlopeInsideInterpolation
+        @test model.dynamics.terrain_metrics.terrain_discretization isa SlopeInsideInterpolation
         time_step!(model, 0.01)
         @test model.clock.iteration == 1
         @test isfinite(maximum(abs, interior(model.momentum.ρu)))
         @test isfinite(maximum(abs, interior(model.dynamics.dry_density)))
     end
 
-    @testset "Acoustic substep applies terrain ρw̃ slope correction [$(nameof(typeof(formulation)))]" for formulation in TERRAIN_FORMULATIONS
-        # The contravariant vertical-momentum perturbation ρw̃ = ρw − slopeₓ·ρu − slopeᵧ·ρv
-        # carries a horizontal slope correction slopeₓ·∂ₓ(Cᴸ(ρθ)′) in its acoustic
-        # pressure-gradient force, so that force is qᵈ ∂z(Cᴸ(ρθ)′) minus that correction.
+    @testset "The vertical acoustic force over terrain is vertical alone [$(nameof(typeof(formulation)))]" for
+            formulation in TERRAIN_FORMULATIONS
+        # The substeps advance the Cartesian (ρw)′, whose acoustic pressure force is qᵈ ∂z(Cᴸ(ρθ)′):
+        # no slope projection of the horizontal pressure force, which is not zero over the hill.
         Nx, Nz = 8, 6
         Lx, Lz = 10000.0, 5000.0
 
@@ -520,13 +525,13 @@ const six_substeps_cfl = 0.005
         materialize_terrain!(grid, x -> 300 * exp(-x^2 / 2000^2))
 
         dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization();
-                                        slope_stencil = SlopeOutsideInterpolation(),
+                                        terrain_discretization = SlopeOutsideInterpolation(),
                                         reference_potential_temperature = 300)
         model = AtmosphereModel(grid; dynamics)
         d = model.dynamics
 
         # Linearization coefficients and a non-constant ρθ′ perturbation (varies in x
-        # so the horizontal slope correction is genuinely nonzero over the mountain).
+        # so the horizontal pressure force is genuinely nonzero over the mountain).
         ρθ′ = CenterField(grid)
         Cᴸ  = CenterField(grid)
         for i in 1:Nx, k in 1:Nz
@@ -538,20 +543,18 @@ const six_substeps_cfl = 0.005
         fill_halo_regions!(ρθ′)
         fill_halo_regions!(Cᴸ)
 
-        correction_seen = false
+        horizontal_force_seen = false
         for i in 3:Nx-2, k in 2:Nz-1
-            ∂z_p′      = ∂zᶜᶜᶠ(i, 1, k, grid, δpᴸ, ρθ′, Cᴸ)
-            correction = terrain_horizontal_linearized_pressure_gradient_correction(i, 1, k, grid, d, ρθ′, Cᴸ)
+            ∂z_p′ = ∂zᶜᶜᶠ(i, 1, k, grid, δpᴸ, ρθ′, Cᴸ)
+            qᵈ    = dynamics_mass_fractionᶜᶜᶠ(i, 1, k, grid, d)
+            @test vertical_pressure_force′(i, 1, k, grid, d, ρθ′, Cᴸ) == qᵈ * ∂z_p′
 
-            qᵈ         = dynamics_mass_fractionᶜᶜᶠ(i, 1, k, grid, d)
-
-            @test vertical_pressure_force′(i, 1, k, grid, d, ρθ′, Cᴸ) == qᵈ * ∂z_p′ - correction
-
-            correction_seen = correction_seen || (abs(correction) > 1e-10)
+            projection = terrain_slope_x_ccf(i, 1, k, grid) * ℑzᵃᵃᶠ(i, 1, k, grid, ℑxᶜᵃᵃ, ∇ˣp′, d, ρθ′, Cᴸ)
+            horizontal_force_seen = horizontal_force_seen || (abs(projection) > 1e-10)
         end
 
-        # The slope correction is genuinely nonzero over the mountain.
-        @test correction_seen
+        # A projection of the horizontal force would be genuinely nonzero over the mountain.
+        @test horizontal_force_seen
     end
 
     @testset "3D TFVD with non-Flat y: split-explicit + ∂y pressure gradient" begin
@@ -579,23 +582,6 @@ const six_substeps_cfl = 0.005
         time_step!(model, 0.1)
         @test isfinite(maximum(abs, model.velocities.w))
         @test isfinite(maximum(abs, model.velocities.v))
-
-        # Compare both pressure states on all interior z-faces, including cells on a seam.
-        if default_arch isa CPU
-            sub = model.timestepper.substepper
-            P = sub.perturbation_pressure_gradient
-            store_perturbation_pressure_gradients!(P, sub, model)
-            Cᴸ = sub.linearization_pressure_coefficient
-            for (stored, ρθ) in ((P.predictor, sub.density_potential_temperature_predictor),
-                                  (P.old, sub.density_potential_temperature_perturbation))
-                direct = [terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, model.dynamics, ρθ, Cᴸ)
-                          for i in 1:Nx, j in 1:Ny, k in 2:Nz]
-                cached = [stored_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, stored)
-                          for i in 1:Nx, j in 1:Ny, k in 2:Nz]
-                @test all(isfinite, direct) && any(!iszero, direct)
-                @test isequal(cached, direct)
-            end
-        end
     end
 
     # Terrain grids of every lateral topology the substep loop supports, with a hill in the middle
@@ -642,26 +628,7 @@ const six_substeps_cfl = 0.005
         yfaces = TY === Flat ? (1:1) : TY === Periodic ? (1:Ny) : (1:Ny+1)
         js = TY === Flat ? (1:1) : (1:Ny)
 
-        # A bounded grid needs the far east and north faces too. Poison the cache
-        # so a missed write cannot pass just because the boundary gradient is zero.
-        if default_arch isa CPU
-            P = model.timestepper.substepper.perturbation_pressure_gradient
-            for stored in (P.predictor, P.old), field in stored
-                fill!(parent(field), NaN)
-            end
-            states = (; density_potential_temperature_predictor = ρθ′,
-                        density_potential_temperature_perturbation = δ,
-                        linearization_pressure_coefficient = Cᴸ)
-            store_perturbation_pressure_gradients!(P, states, model)
-            for (stored, state) in ((P.predictor, ρθ′), (P.old, δ))
-                @test all(stored.x[i, j, k] == dry_mass_weightedᶠᶜᶜ(i, j, k, grid, d, ∇ˣp′, state, Cᴸ)
-                          for k in 1:Nz, j in js, i in xfaces)
-                @test all(stored.y[i, j, k] == dry_mass_weightedᶜᶠᶜ(i, j, k, grid, d, ∇ʸp′, state, Cᴸ)
-                          for k in 1:Nz, j in yfaces, i in 1:Nx)
-            end
-        end
-
-        # The old slope-inside correction, written with the halo-reading operators.
+        # The slope-inside correction, written with the halo-reading operators.
         slope_x_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_x_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
         slope_y_∂z(i, j, k, grid, ρθ′, Cᴸ) = terrain_slope_y_ccf(i, j, k, grid) * ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
         inside_x(i, j, k) = δxᶠᶜᶜ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) * Δx⁻¹ᶠᶜᶜ(i, j, k, grid) - ℑzEᵃᵃᶜ(i, j, k, grid, ℑxᶠᵃᵃ, slope_x_∂z, ρθ′, Cᴸ)
@@ -694,11 +661,6 @@ const six_substeps_cfl = 0.005
         # post-solve recovery, at every cell.
         for k in 1:Nz+1, j in js, i in 1:Nx
             @test ∂zTᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ) == ∂zᶜᶜᶠ(i, j, k, grid, δpᴸ, ρθ′, Cᴸ)
-            if 1 < k < Nz + 1
-                @test terrain_horizontal_linearized_pressure_gradient_correction(i, j, k, grid, d, ρθ′, Cᴸ) ==
-                      terrain_slope_x_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, dry_mass_weightedᶠᶜᶜ, d, ∇ˣp′, ρθ′, Cᴸ) +
-                      terrain_slope_y_ccf(i, j, k, grid) * ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, dry_mass_weightedᶜᶠᶜ, d, ∇ʸp′, ρθ′, Cᴸ)
-            end
             if k ≤ Nz
                 @test ℑzTᵃᵃᶠ(i, j, k, grid, ℑxTᶜᵃᵃ, ρu′) == ℑzᵃᵃᶠ(i, j, k, grid, ℑxᶜᵃᵃ, ρu′)
                 @test ℑzTᵃᵃᶠ(i, j, k, grid, ℑyTᵃᶜᵃ, ρv′) == ℑzᵃᵃᶠ(i, j, k, grid, ℑyᵃᶜᵃ, ρv′)
@@ -707,11 +669,9 @@ const six_substeps_cfl = 0.005
     end
 
     # A periodic channel has no preferred column, so the flow over a hill must not depend on where
-    # the hill sits relative to the edge of the grid. The slow tendency of the contravariant
-    # vertical momentum interpolates the horizontal momentum tendencies across the periodic edge,
-    # where it read their halos, which nothing fills: with the hill across the edge, the last
-    # column lost the tendency (Wicker–Skamarock, 10⁻⁵ of ρw in ten steps) or took the stage
-    # combination of a multirate infinitesimal step without it (0.7 of ρw).
+    # the hill sits relative to the edge of the grid. Everything that interpolates the horizontal
+    # momentum or its tendencies to the columns must read the periodic images across the edge: with
+    # the hill there, a stale halo changes the last column.
     @testset "Flow over a hill in a periodic channel is translation invariant [$timestepper]" for
             timestepper in (:AcousticRungeKutta3, :MultirateInfinitesimalStep)
 
@@ -781,4 +741,50 @@ const six_substeps_cfl = 0.005
         @test maximum(abs, interior(model.velocities.u)) < 0.1
     end
 end
+end
+
+using Breeze.CompressibleEquations: AdjointPressureFlux
+using Oceananigans.Operators: Vᶜᶜᶜ
+
+@testset "MIS with AdjointPressureFlux recovers the explicit acoustic force" begin
+    # A stretched SLEVE mesh and a wave with both horizontal and vertical
+    # gradients sample the metric correction, the wall solve and the recovery.
+    nx, nz = 16, 8
+    z = TerrainFollowingVerticalDiscretization([0., 315., 690., 1125., 1620., 2175., 2790., 3465., 4200.];
+                                               formulation=TwoLevelDecay(large_scale_height=2800.,
+                                                                         small_scale_height=1200.))
+    grid = RectilinearGrid(CPU(); size=(nx, nz), x=(0., 8000.), z, halo=(5, 5), topology=(Periodic, Flat, Bounded))
+    materialize_terrain!(grid, x -> 210 + 130cospi(x/1000))
+    constants = ThermodynamicConstants(Float64; gravitational_acceleration=0)
+    ρ₀ = 1e5 / (dry_air_gas_constant(constants) * 300)
+    ρ(x, z) = ρ₀ * (1 + 1e-4 * cospi(x/2000) * cospi(z/1350))
+    function initialize_acoustic_model(td, timestepper)
+        dynamics = CompressibleDynamics(td; terrain_discretization=AdjointPressureFlux(),
+                                        base_pressure=1e5, reference_state=nothing)
+        model = AtmosphereModel(grid; dynamics, timestepper, thermodynamic_constants=constants,
+                                advection=Centered(order=2))
+        set!(model; ρ, θ=300., enforce_mass_conservation=false)
+        update_state!(model)
+        return model
+    end
+
+    explicit = initialize_acoustic_model(ExplicitTimeStepping(), :SSPRungeKutta3)
+    split = SplitExplicitTimeDiscretization(; substeps=4, damping=NoDivergenceDamping())
+    mis = initialize_acoustic_model(split, :MultirateInfinitesimalStep)
+    G = explicit.timestepper.Gⁿ
+    V = [Vᶜᶜᶜ(i, 1, k, grid) for i=1:nx, j=1:1, k=1:nz]
+    M₀ = sum(V .* interior(mis.dynamics.dry_density))
+    Δt = 1e-4
+    time_step!(mis, Δt)
+    for (momentum, tendency, levels) in ((mis.momentum.ρu, G.ρu, 1:nz), (mis.momentum.ρw, G.ρw, 2:nz))
+        acceleration = interior(momentum)[:, :, levels] ./ Δt
+        force = interior(tendency)[:, :, levels]
+        @test maximum(abs, force) > 1e-4
+        @test maximum(abs, acceleration .- force) < 1e-6 * maximum(abs, force)
+    end
+    for step in 1:10
+        time_step!(mis, 0.2)
+    end
+    @test sum(V .* interior(mis.dynamics.dry_density)) ≈ M₀ rtol=1e-13
+    @test iszero(maximum(abs, interior(mis.dynamics.contravariant_vertical_momentum)[:, :, 1]))
 end

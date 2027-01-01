@@ -62,6 +62,7 @@ const TEST_GROUPS = Dict(
         "tke_closure_configurations",
         "tke_face_mixing_length",
         "turbulence_closures",
+        "cartesian_vertical_momentum",
         "utils",
         "vertical_diffusion",
         "yin_yang",

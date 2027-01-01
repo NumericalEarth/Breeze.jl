@@ -500,8 +500,8 @@ first_recombined_exchange(exchange, storages) = exchange
 # next evaluation of the tendencies replaces them
 momentum_before_solve(model) = (model.timestepper.Gⁿ.ρu, model.timestepper.Gⁿ.ρv)
 
-# Not the last face of a `Bounded` direction, on which no kernel stores a tendency but on which some read one: the slow
-# tendency of the vertical momentum over terrain interpolates from it
+# Not the last face of a `Bounded` direction: no kernel stores a tendency there, so the momentum would stay in the
+# storage of the tendencies
 @kernel function _copy_horizontal_momentum!(ρu⁻, ρv⁻, ρu, ρv)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
