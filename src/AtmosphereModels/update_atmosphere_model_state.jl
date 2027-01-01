@@ -68,6 +68,7 @@ function refresh_diagnostic_state!(model)
 
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
+    # Synchronous: nothing completes an asynchronous fill here, so a `Distributed` grid would never receive the tracers' halos
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
     # Momentum is a prognostic field, filled just above, and so is the continuity density
     # unless it is a reference profile (anelastic dynamics).
