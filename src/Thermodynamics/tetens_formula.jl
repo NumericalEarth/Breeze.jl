@@ -157,35 +157,35 @@ end
 # ∂ ln pᵛ⁺ / ∂T of Tetens' formula, a (Tᵣ - δT) / (T - δT)²
 @inline tetens_log_pressure_temperature_derivative(T, a, Tᵣ, δT) = a * (Tᵣ - δT) / ((T - δT) * (T - δT))
 
-@inline function temperature_derivative_of_log_saturation_vapor_pressure(T,
-                                                                         constants::TetensFormulaThermodynamicConstants,
-                                                                         ::PlanarLiquidSurface)
+@inline function ∂T_log_saturation_vapor_pressure(T,
+                                                  constants::TetensFormulaThermodynamicConstants,
+                                                  ::PlanarLiquidSurface)
     tf = constants.saturation_vapor_pressure
     return tetens_log_pressure_temperature_derivative(T, tf.liquid_coefficient, tf.reference_temperature, tf.liquid_temperature_offset)
 end
 
-@inline function temperature_derivative_of_log_saturation_vapor_pressure(T,
-                                                                         constants::TetensFormulaThermodynamicConstants,
-                                                                         ::PlanarIceSurface)
+@inline function ∂T_log_saturation_vapor_pressure(T,
+                                                  constants::TetensFormulaThermodynamicConstants,
+                                                  ::PlanarIceSurface)
     tf = constants.saturation_vapor_pressure
     return tetens_log_pressure_temperature_derivative(T, tf.ice_coefficient, tf.reference_temperature, tf.ice_temperature_offset)
 end
 
 # The mixed-phase surface interpolates the pressures linearly in the liquid fraction λ
-@inline function temperature_derivative_of_log_saturation_vapor_pressure(T,
-                                                                         constants::TetensFormulaThermodynamicConstants,
-                                                                         surface::PlanarMixedPhaseSurface)
+@inline function ∂T_log_saturation_vapor_pressure(T,
+                                                  constants::TetensFormulaThermodynamicConstants,
+                                                  surface::PlanarMixedPhaseSurface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
-    ∂ˡ = temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
-    ∂ⁱ = temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    ∂ˡ = ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    ∂ⁱ = ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
     λ = surface.liquid_fraction
     return (λ * pᵛ⁺ˡ * ∂ˡ + (1 - λ) * pᵛ⁺ⁱ * ∂ⁱ) / (λ * pᵛ⁺ˡ + (1 - λ) * pᵛ⁺ⁱ)
 end
 
-@inline function liquid_fraction_derivative_of_log_saturation_vapor_pressure(T,
-                                                                             constants::TetensFormulaThermodynamicConstants,
-                                                                             surface)
+@inline function ∂λ_log_saturation_vapor_pressure(T,
+                                                  constants::TetensFormulaThermodynamicConstants,
+                                                  surface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
     return (pᵛ⁺ˡ - pᵛ⁺ⁱ) / saturation_vapor_pressure(T, constants, surface)

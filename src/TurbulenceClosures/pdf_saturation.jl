@@ -42,8 +42,8 @@ end
     ℒⁱ = ice_latent_heat(T, constants)
     ℒ = λ * ℒˡ + (1 - λ) * ℒⁱ
     surface = saturation_surface(equilibrium, T)
-    ∂ln_pᵛ⁺∂T = temperature_derivative_of_log_saturation_vapor_pressure(T, constants, surface)
-    ∂ln_pᵛ⁺∂λ = ifelse(∂λ∂T == 0, zero(T), liquid_fraction_derivative_of_log_saturation_vapor_pressure(T, constants, surface))
+    ∂ln_pᵛ⁺∂T = ∂T_log_saturation_vapor_pressure(T, constants, surface)
+    ∂ln_pᵛ⁺∂λ = ifelse(∂λ∂T == 0, zero(T), ∂λ_log_saturation_vapor_pressure(T, constants, surface))
     return ℒ, ∂ln_pᵛ⁺∂T + ∂λ∂T * ∂ln_pᵛ⁺∂λ
 end
 

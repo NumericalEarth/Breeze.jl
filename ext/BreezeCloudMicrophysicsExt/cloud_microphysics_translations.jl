@@ -31,7 +31,7 @@ const Γ = SF.gamma
     pᵛ⁺ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
 
     # T ∂ ln pᵛ⁺ / ∂T of the model's saturation vapor pressure (ℒˡ / (Rᵛ T) for the Clausius-Clapeyron formula)
-    T∂ln_pᵛ⁺∂T = T * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    T∂ln_pᵛ⁺∂T = T * ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
 
     return 1 / (ℒˡ / K_therm / T * (T∂ln_pᵛ⁺∂T - 1) + Rᵛ * T / D_vapor / pᵛ⁺)
 end
@@ -43,7 +43,7 @@ end
     pᵛ⁺ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
 
     # TODO: notation for the thermal diffusivity K_therm?
-    T∂ln_pᵛ⁺∂T = T * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    T∂ln_pᵛ⁺∂T = T * ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
 
     return 1 / (ℒⁱ / (K_therm * T) * (T∂ln_pᵛ⁺∂T - 1) + Rᵛ * T / (D_vapor * pᵛ⁺))
 end
@@ -609,8 +609,8 @@ Base.summary(::AerosolActivation) = "AerosolActivation"
     # ARG parameters (Eq. 11, 12 in Abdul-Razzak et al. 1998)
     # α = rate of change of saturation ratio due to adiabatic cooling
     # with ∂ ln pᵛ⁺ / ∂T of the model's saturation vapor pressure over liquid and over ice
-    ∂ln_pᵛ⁺ˡ∂T = temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
-    ∂ln_pᵛ⁺ⁱ∂T = temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    ∂ln_pᵛ⁺ˡ∂T = ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    ∂ln_pᵛ⁺ⁱ∂T = ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
     α = pᵛ / pᵛ⁺ * (∂ln_pᵛ⁺ˡ∂T * g / cᵖᵐ - g / (Rᵐ * T))
     # γ = thermodynamic factor for condensation
     γ = Rᵛ * T / pᵛ⁺ + pᵛ / pᵛ⁺ * Rᵐ * ℒˡ * ∂ln_pᵛ⁺ˡ∂T * T / (cᵖᵐ * p)

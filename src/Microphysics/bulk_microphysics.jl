@@ -12,7 +12,7 @@ using Breeze.Thermodynamics:
     condensate_latent_energy,
     exner_exponent,
     specific_heat_difference,
-    temperature_derivative_of_log_saturation_vapor_pressure,
+    ∂T_log_saturation_vapor_pressure,
     isobaric_saturation_adjustment_factor,
     PlanarLiquidSurface,
     PlanarIceSurface
@@ -122,7 +122,7 @@ Base.summary(::ConstantRateCondensateFormation) = "ConstantRateCondensateFormati
 # Response dqᵛ⁺/dqᶜ of the saturation specific humidity to forming condensate qᶜ from vapor at
 # fixed total water and at the constraint the thermodynamic state is closed on, with
 # qᵛ⁺ = pᵛ⁺ / (ρ Rᵛ T) and ∂ ln pᵛ⁺ / ∂T that of the model's saturation vapor pressure over the phase's surface
-# (`∂ln_pᵛ⁺∂T`, `temperature_derivative_of_log_saturation_vapor_pressure`). Forming condensate changes Rᵐ by
+# (`∂ln_pᵛ⁺∂T`, `∂T_log_saturation_vapor_pressure`). Forming condensate changes Rᵐ by
 # −Rᵛ dqᶜ and cᵖᵐ by −Δcᵖ dqᶜ, where Δcᵖ = cᵖᵛ − cᶜ is the phase's `specific_heat_difference`.
 # At fixed pressure (reference-pressure states) the factor is Thermodynamics'
 # `isobaric_saturation_adjustment_factor` (see `thermodynamic_adjustment_factor` below).
@@ -179,7 +179,7 @@ its chosen Exner exponent and the temperature its `temperature_solver` returns.
 @inline thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, constants) =
     thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, liquid_latent_heat(T, constants),
                                     specific_heat_difference(constants, constants.liquid),
-                                    temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface()), constants)
+                                    ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface()), constants)
 
 @inline thermodynamic_adjustment_factor(qᵛ⁺, T, 𝒰, ℒ, Δcᵖ, ∂ln_pᵛ⁺∂T, constants) =
     1 + saturation_response(𝒰, qᵛ⁺, T, ℒ, Δcᵖ, ∂ln_pᵛ⁺∂T, constants)
@@ -198,7 +198,7 @@ deposition/sublimation tendencies (ice analogue of `thermodynamic_adjustment_fac
 @inline ice_thermodynamic_adjustment_factor(qᵛ⁺ⁱ, T, 𝒰, constants) =
     thermodynamic_adjustment_factor(qᵛ⁺ⁱ, T, 𝒰, ice_latent_heat(T, constants),
                                     specific_heat_difference(constants, constants.ice),
-                                    temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface()), constants)
+                                    ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface()), constants)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

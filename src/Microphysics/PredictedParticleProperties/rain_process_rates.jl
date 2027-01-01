@@ -240,7 +240,7 @@ end
     e_s = P * qᵛ⁺ˡ_safe / (ε + qᵛ⁺ˡ_safe * (1 - ε))
 
     # T ∂ ln pᵛ⁺ˡ / ∂T of the model's saturation vapor pressure (ℒˡ / (Rᵛ T) for the Clausius-Clapeyron formula)
-    T∂ln_pᵛ⁺ˡ∂T = T * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    T∂ln_pᵛ⁺ˡ∂T = T * ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     A = ℒˡ / (Kᵃ * T) * (T∂ln_pᵛ⁺ˡ∂T - 1)
     B = Rᵛ * T / (e_s * Dᵛ)
     # Φ is only ever a divisor, so the floor is the generic division guard rather than

@@ -183,35 +183,35 @@ end
     return ifelse(x >= xₘ, polynomial_slope, tail_slope)
 end
 
-@inline function temperature_derivative_of_log_saturation_vapor_pressure(T,
-                                                                         constants::FlatauPolynomialThermodynamicConstants,
-                                                                         ::PlanarLiquidSurface)
+@inline function ∂T_log_saturation_vapor_pressure(T,
+                                                  constants::FlatauPolynomialThermodynamicConstants,
+                                                  ::PlanarLiquidSurface)
     fp = constants.saturation_vapor_pressure
     return flatau_log_pressure_temperature_derivative(T, fp, fp.liquid_coefficients, fp.liquid_tail)
 end
 
-@inline function temperature_derivative_of_log_saturation_vapor_pressure(T,
-                                                                         constants::FlatauPolynomialThermodynamicConstants,
-                                                                         ::PlanarIceSurface)
+@inline function ∂T_log_saturation_vapor_pressure(T,
+                                                  constants::FlatauPolynomialThermodynamicConstants,
+                                                  ::PlanarIceSurface)
     fp = constants.saturation_vapor_pressure
     return flatau_log_pressure_temperature_derivative(T, fp, fp.ice_coefficients, fp.ice_tail)
 end
 
 # The mixed-phase surface interpolates the pressures linearly in the liquid fraction λ
-@inline function temperature_derivative_of_log_saturation_vapor_pressure(T,
-                                                                         constants::FlatauPolynomialThermodynamicConstants,
-                                                                         surface::PlanarMixedPhaseSurface)
+@inline function ∂T_log_saturation_vapor_pressure(T,
+                                                  constants::FlatauPolynomialThermodynamicConstants,
+                                                  surface::PlanarMixedPhaseSurface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
-    ∂ˡ = temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
-    ∂ⁱ = temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    ∂ˡ = ∂T_log_saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    ∂ⁱ = ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
     λ = surface.liquid_fraction
     return (λ * pᵛ⁺ˡ * ∂ˡ + (1 - λ) * pᵛ⁺ⁱ * ∂ⁱ) / (λ * pᵛ⁺ˡ + (1 - λ) * pᵛ⁺ⁱ)
 end
 
-@inline function liquid_fraction_derivative_of_log_saturation_vapor_pressure(T,
-                                                                             constants::FlatauPolynomialThermodynamicConstants,
-                                                                             surface)
+@inline function ∂λ_log_saturation_vapor_pressure(T,
+                                                  constants::FlatauPolynomialThermodynamicConstants,
+                                                  surface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
     return (pᵛ⁺ˡ - pᵛ⁺ⁱ) / saturation_vapor_pressure(T, constants, surface)

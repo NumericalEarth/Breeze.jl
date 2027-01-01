@@ -207,7 +207,7 @@ end
 @inline function p3_ice_liquid_psychrometric_correction(qᵛ⁺ⁱ, q, T, constants)
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵐ = mixture_heat_capacity(q, constants)
-    ∂qᵛ⁺ⁱ∂T = qᵛ⁺ⁱ * temperature_derivative_of_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    ∂qᵛ⁺ⁱ∂T = qᵛ⁺ⁱ * ∂T_log_saturation_vapor_pressure(T, constants, PlanarIceSurface())
     return 1 + ℒˡ * ∂qᵛ⁺ⁱ∂T / cᵖᵐ
 end
 
