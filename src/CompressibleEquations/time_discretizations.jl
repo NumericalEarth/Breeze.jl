@@ -229,8 +229,7 @@ Fields
   ``γ_y = α Δy^2 / Δτ``). Setting `length_scale = ℓ` forces a fixed
   ``γ = α \\, ℓ² / Δτ`` in both horizontal directions.
 - `damp_vertical`: If `true`, the vertical part of the divergence
-  damping is folded into the column tridiag (a Laplacian on `(ρw)′` in
-  height coordinates or `(ρw̃)′` in terrain-following coordinates).
+  damping is folded into the column tridiag (a Laplacian on `(ρw)′`).
   If `false` (default), no extra vertical damping is applied — the
   vertical acoustic modes are damped solely by the off-centering of the
   implicit pressure-gradient solve (``\\omega > 0.5``), which Klemp et
@@ -604,6 +603,76 @@ convert_acoustic_parameter(::Type{FT}, sponge::UpperSponge) where FT =
     UpperSponge(convert(FT, sponge.damping_rate), convert(FT, sponge.depth),
                 sponge.ramp, sponge.mask, sponge.damping_profile)
 
+#####
+##### How an acoustic substep launches its vertical update
+#####
+
+"""
+$(TYPEDEF)
+
+The launch of a kernel that takes one thread per column.
+
+Fields:
+- `workgroup`: the columns of a block, `(wx, wy)`. Blocks are never larger than the grid; for a slice
+  in `y` take `(1, 128)`.
+- `maximum_registers`: a cap on the registers per thread on CUDA devices, `nothing` for none. With
+  fewer registers per thread more columns are in flight, until the compiler has to spill. The cap
+  changes the register allocation only. Other architectures ignore it.
+"""
+struct ColumnLaunchSettings{R}
+    workgroup :: Tuple{Int, Int}
+    maximum_registers :: R
+end
+
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return a [`ColumnLaunchSettings`](@ref).
+"""
+function ColumnLaunchSettings(; workgroup = (128, 1), maximum_registers = nothing)
+    workgroup isa NTuple{2, Int} && all(>(0), workgroup) ||
+        throw(ArgumentError("`workgroup` must be a tuple of two positive integers (got $(workgroup))"))
+
+    maximum_registers isa Union{Nothing, Int} ||
+        throw(ArgumentError("`maximum_registers` must be `nothing` or an integer (got $(maximum_registers))"))
+
+    return ColumnLaunchSettings(workgroup, maximum_registers)
+end
+
+"""
+$(TYPEDEF)
+
+How an acoustic substep launches its vertical update: the predictors, the right-hand side of the
+``(ρw)′`` tridiagonal system, its solve, and the recovery of ``ρ′`` and ``(ρθ)′`` from the solution.
+"""
+abstract type AcousticVerticalUpdate end
+
+"""
+$(TYPEDEF)
+
+The default [`AcousticVerticalUpdate`](@ref): separate launches for the predictors, the right-hand
+side, the tridiagonal substitution and the recovery.
+"""
+struct SeparateVerticalKernels <: AcousticVerticalUpdate end
+
+"""
+$(TYPEDEF)
+
+An [`AcousticVerticalUpdate`](@ref) in one launch with one thread per column, which sweeps the column
+three times: up for the predictors and their implicit vertical advection, down for the right-hand
+side of the ``(ρw)′`` system and its elimination, up for the solution and the recovery of ``ρ′`` and
+``(ρθ)′``. The results agree with those of [`SeparateVerticalKernels`](@ref) to rounding.
+
+Fields:
+- `launch`: the [`ColumnLaunchSettings`](@ref) of the kernels, built from the keyword arguments
+  of the constructor.
+"""
+struct ThreeSweepColumn{L} <: AcousticVerticalUpdate
+    launch :: L
+end
+
+ThreeSweepColumn(; kw...) = ThreeSweepColumn(ColumnLaunchSettings(; kw...))
+
 """
 $(TYPEDEF)
 
@@ -614,8 +683,17 @@ or a multirate infinitesimal step) and acoustic terms with split-explicit inner 
 The constructor accepts `substeps` or an `acoustic_cfl` for choosing the
 number of acoustic substeps, a `forward_weight` for off-centering the acoustic
 solve, an acoustic `damping` strategy such as
-[`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), and a
-`substep_distribution` such as [`ProportionalSubsteps`](@ref).
+[`ThermalDivergenceDamping`](@ref), an optional [`UpperSponge`](@ref), a
+`substep_distribution` such as [`ProportionalSubsteps`](@ref), and a `vertical_update`, the
+[`AcousticVerticalUpdate`](@ref) that launches the vertically implicit part of a substep
+([`SeparateVerticalKernels`](@ref) by default, or [`ThreeSweepColumn`](@ref)).
+
+Over terrain the substeps advance the Cartesian vertical momentum ``ρw``, which feels vertical
+forces only. The flux through the coordinate surfaces is diagnosed once per substep by applying the
+terrain flux operator to the horizontal momentum that the substep has already advanced, and enters
+the pressure and density predictors with the whole substep as its weight. No horizontal pressure
+gradient is evaluated at vertical faces. With `terrain_discretization = AdjointPressureFlux()` and
+`forward_weight = 0.5` the substep conserves a discrete acoustic energy.
 
 Backward integration (`time_step!(model, Δt)` with `Δt < 0`) is supported
 for the linearized acoustic substep loop. See the field-documentation
@@ -623,7 +701,8 @@ docstring for the A-stability argument, sign-handling of the adaptive
 substep count, and the irreversibility caveat for the optional
 [`UpperSponge`](@ref).
 """
-struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution}
+struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistribution,
+                                       VU <: AcousticVerticalUpdate}
     substeps :: N
     acoustic_cfl :: FT
     forward_weight :: FT
@@ -635,6 +714,7 @@ struct SplitExplicitTimeDiscretization{N, FT, D, US, AD <: AcousticSubstepDistri
     sponge :: US
     substep_distribution :: AD
     open_boundary_relaxation :: FT
+    vertical_update :: VU
 end
 
 function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
@@ -648,7 +728,8 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
                                          damping = ThermalDivergenceDamping(; coefficient = FT(0.1)),
                                          sponge = nothing,
                                          substep_distribution = ProportionalSubsteps(),
-                                         open_boundary_relaxation = FT(0.5))
+                                         open_boundary_relaxation = FT(0.5),
+                                         vertical_update = SeparateVerticalKernels())
 
     damping isa AcousticDampingStrategy ||
         throw(ArgumentError("`damping` must be an `AcousticDampingStrategy`"))
@@ -662,6 +743,9 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
     0 < open_boundary_relaxation ≤ 1 ||
         throw(ArgumentError("`open_boundary_relaxation` must be in (0, 1] (got $(open_boundary_relaxation))"))
 
+    vertical_update isa AcousticVerticalUpdate ||
+        throw(ArgumentError("`vertical_update` must be an `AcousticVerticalUpdate`"))
+
     return SplitExplicitTimeDiscretization(
         substeps,
         convert(FT, acoustic_cfl),
@@ -674,6 +758,7 @@ function SplitExplicitTimeDiscretization(FT=Oceananigans.defaults.FloatType;
         convert_acoustic_parameter(FT, sponge),
         substep_distribution,
         convert(FT, open_boundary_relaxation),
+        vertical_update,
     )
 end
 

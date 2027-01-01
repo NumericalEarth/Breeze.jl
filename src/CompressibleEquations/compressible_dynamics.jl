@@ -95,10 +95,14 @@ Keyword Arguments
 - `reference_vapor_mass_fraction`: Optional vapor mass fraction for building a moist
   compressible reference state. Can be a constant `qᵛ`, function `qᵛ(z)`, or field,
   and is used with `reference_potential_temperature`.
-- `slope_stencil`: Pressure-gradient slope-interpolation stencil for terrain-following grids.
-  Default: [`SlopeOutsideInterpolation`](@ref). Ignored on non-terrain-following grids.
-- `terrain_metrics`: Escape hatch — pass a pre-built [`TerrainMetrics`](@ref) to bypass the
-  automatic build. Default: `nothing` (auto-build from the grid using `slope_stencil`).
+- `terrain_discretization`: Select the pressure and transport operators on terrain-following
+  grids. Defaults to [`SlopeOutsideInterpolation`](@ref). [`SlopeInsideInterpolation`](@ref)
+  changes where the pressure gradient uses the slope.
+  `Breeze.CompressibleEquations.AdjointPressureFlux()` also couples the mass flux through the
+  coordinate surfaces and the ground boundary condition to the pressure force. Materialize
+  terrain before constructing the model. This option has no effect on height-coordinate grids.
+- `terrain_metrics`: Supply pre-built [`TerrainMetrics`](@ref) to bypass automatic construction
+  from the grid and `terrain_discretization`.
 - `reference_state`: Whether to carry the single hydrostatic reference state used for the
   perturbation-form pressure-gradient force and buoyancy. Default: `:auto` — on a bounded vertical
   grid, build a standard-atmosphere (`θᵣ = 288` K) hydrostatic reference: a 1D column on
@@ -125,7 +129,7 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
                               reference_potential_temperature = nothing,
                               reference_temperature = nothing,
                               reference_vapor_mass_fraction = nothing,
-                              slope_stencil = SlopeOutsideInterpolation(),
+                              terrain_discretization = SlopeOutsideInterpolation(),
                               terrain_metrics = nothing,
                               reference_state = :auto,
                               temperature_tolerance = nothing,
@@ -177,11 +181,9 @@ function CompressibleDynamics(time_discretization::TD = ExplicitTimeStepping();
     else
         explicit_profile ? profile_spec : AutoReference()
     end
-    # Stash either a pre-built TerrainMetrics (escape hatch) or the stencil flavor in the
-    # `terrain_metrics` slot. `materialize_dynamics` resolves it: a stencil instance triggers
-    # `build_terrain_metrics(grid, stencil)` for TFVD grids; on non-TFVD grids the slot is
-    # zeroed regardless. The contravariant fields and reference state are built there too.
-    terrain_metrics_spec = terrain_metrics === nothing ? slope_stencil : terrain_metrics
+
+    # Retain pre-built metrics or store the choice until the grid is known.
+    terrain_metrics_spec = something(terrain_metrics, terrain_discretization)
     return CompressibleDynamics(time_discretization, nothing, nothing, nothing, pˢᵗ, p₀, ref_spec,
                                 terrain_metrics_spec,
                                 nothing, nothing, nothing)
@@ -261,6 +263,8 @@ function AtmosphereModels.materialize_dynamics(dynamics::CompressibleDynamics, g
     # `TerrainMetrics` passes through, anything else (a stencil flavor like
     # `SlopeOutsideInterpolation()`) drives `build_terrain_metrics(grid, ·)`.
     terrain_metrics = materialize_terrain_metrics(dynamics, grid)
+    terrain_metrics = prepare_terrain_metrics(terrain_metrics, dynamics, grid,
+                                              thermodynamic_constants.gravitational_acceleration)
 
     # Build the single, grid-polymorphic reference state (or `nothing`). The reference is an
     # `ExnerReferenceState` in discrete hydrostatic balance, used identically by the flat and
@@ -456,7 +460,8 @@ without_sponge(td::SplitExplicitTimeDiscretization) =
                                     td.damping,
                                     nothing,
                                     td.substep_distribution,
-                                    td.open_boundary_relaxation)
+                                    td.open_boundary_relaxation,
+                                    td.vertical_update)
 
 # Adiabatic-balance twin dynamics (extends the solver-agnostic fallback in AtmosphereModels). The
 # sponge is always stripped — it is irreversible. The default builds the fully-explicit twin
@@ -646,13 +651,13 @@ end
 ##### Momentum and velocity materialization
 #####
 
-function AtmosphereModels.materialize_momentum_and_velocities(::CompressibleDynamics, grid, boundary_conditions)
+function AtmosphereModels.materialize_momentum_and_velocities(dynamics::CompressibleDynamics, grid, boundary_conditions)
     ρu = XFaceField(grid, boundary_conditions=boundary_conditions.ρu)
     ρv = YFaceField(grid, boundary_conditions=boundary_conditions.ρv)
     # On a terrain-following grid, `ρw` gets the kinematic terrain bottom BC
     # (ρw|₁ = slopeₓ·ρu + slopeᵧ·ρv ⟺ w̃|₁ = 0), dispatched by grid type; other
     # grids keep their given BCs. See `terrain_ρw_boundary_conditions`.
-    ρw = ZFaceField(grid, boundary_conditions=terrain_ρw_boundary_conditions(grid, boundary_conditions.ρw))
+    ρw = ZFaceField(grid, boundary_conditions=terrain_ρw_boundary_conditions(grid, boundary_conditions.ρw, dynamics))
     momentum = (; ρu, ρv, ρw)
 
     # Velocity is diagnostic (u = ρu/ρ via compute_velocities!). Use the auxiliary-field

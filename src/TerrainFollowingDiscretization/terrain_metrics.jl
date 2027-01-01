@@ -75,16 +75,17 @@ Fields
 - `∂x_h`: 2D field storing ``\\partial h / \\partial x`` at `(Face, Center)`
 - `∂y_h`: 2D field storing ``\\partial h / \\partial y`` at `(Center, Face)`
 - `z_top`: Height of the model top (top of the reference coordinate)
-- `pressure_gradient_stencil`: Stencil type for the terrain-corrected horizontal
-  pressure gradient ([`SlopeOutsideInterpolation`](@ref) or
-  [`SlopeInsideInterpolation`](@ref))
+- `terrain_discretization`: The terrain discretization selected by
+  [`CompressibleDynamics`](@ref Breeze.CompressibleEquations.CompressibleDynamics).
+  Options are [`SlopeOutsideInterpolation`](@ref), [`SlopeInsideInterpolation`](@ref)
+  and `Breeze.CompressibleEquations.AdjointPressureFlux()`.
 """
 struct TerrainMetrics{H, SX, SY, FT, PG}
     topography :: H
     ∂x_h :: SX
     ∂y_h :: SY
     z_top :: FT
-    pressure_gradient_stencil :: PG
+    terrain_discretization :: PG
 end
 
 Adapt.adapt_structure(to, m::TerrainMetrics) =
@@ -92,9 +93,10 @@ Adapt.adapt_structure(to, m::TerrainMetrics) =
                    adapt(to, m.∂x_h),
                    adapt(to, m.∂y_h),
                    m.z_top,
-                   m.pressure_gradient_stencil)
+                   adapt(to, m.terrain_discretization))
 
-Base.summary(tf::TerrainMetrics) = "TerrainMetrics for $(summary(tf.topography)) using $(summary(tf.pressure_gradient_stencil))"
+Base.summary(tf::TerrainMetrics) =
+    "TerrainMetrics for $(summary(tf.topography)) using $(summary(tf.terrain_discretization))"
 
 function Base.show(io::IO, tm::TerrainMetrics)
     print(io, "TerrainMetrics", '\n')
@@ -102,5 +104,5 @@ function Base.show(io::IO, tm::TerrainMetrics)
     print(io, "├── ∂x_h: ", prettysummary(tm.∂x_h), '\n')
     print(io, "├── ∂y_h: ", prettysummary(tm.∂y_h), '\n')
     print(io, "├── z_top: ", prettysummary(tm.z_top), '\n')
-    print(io, "└── pressure_gradient_stencil: ", prettysummary(tm.pressure_gradient_stencil))
+    print(io, "└── terrain_discretization: ", prettysummary(tm.terrain_discretization))
 end

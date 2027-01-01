@@ -5,9 +5,13 @@
 ##### advection and a turbulence closure on a `Distributed` grid, and compares the reconstructed
 ##### global solution with the same simulation on a single (serial) grid. Values read across a seam
 ##### between ranks that are neither computed nor exchanged make the two runs differ there:
-##### momentum tendencies on the face past the interior (read by the terrain slow vertical-momentum
-##### tendency), the bottom and top flux boundary conditions on that face, and closure fields in the
-##### halos (read by the closure fluxes).
+##### the horizontal momentum on the face past the interior (read by the terrain flux), the bottom
+##### and top flux boundary conditions on that face, and closure fields in the halos (read by the
+##### closure fluxes).
+#####
+##### Every terrain discretization also runs over steep terrain, with one of the column solves each: the
+##### ground constraint of `AdjointPressureFlux` iterates across the seams, and all ranks must take or leave
+##### the added mass of the column solve together.
 #####
 
 module TerrainSeams
@@ -15,8 +19,12 @@ module TerrainSeams
 using ..DistributedTestSetup
 
 using Breeze
+using Breeze.CompressibleEquations: AdjointPressureFlux, SeparateVerticalKernels,
+                                    ThreeSweepColumn, SteepTerrain, added_mass_slope_threshold, squared_slope_ccf
 using Oceananigans
 using Oceananigans: prognostic_fields
+using Oceananigans.AbstractOperations: KernelFunctionOperation
+using MPI
 using Test
 
 # Rounding differs between CPU and GPU, so the comparison with the serial CPU run is looser on GPU.
@@ -24,24 +32,31 @@ const rtol = use_gpu ? 1e-6 : 1e-8
 
 const Lx, Ly, Lz = 10000, 10000, 5000
 
-function terrain_grid(arch)
+# Off-center and anisotropic, so the slopes differ on every seam
+hill(x, y) = 400 * exp(-((x - 1000)^2 + (y + 500)^2 / 2) / 2000^2)
+
+# Gentle ground across every seam, and a steep hill on one rank
+steep_hill(x, y) = 450 * exp(-((x - 2500)^2 + (y + 2500)^2) / 1000^2) + 60 + 60 * sin(2π * x / Lx) * cos(2π * y / Ly)
+
+function terrain_grid(arch, topography=hill)
     Nx, Ny, Nz = 16, 16, 8
     z = TerrainFollowingVerticalDiscretization(collect(range(0, Lz, length=Nz+1)); formulation=LinearDecay())
     grid = RectilinearGrid(arch; size = (Nx, Ny, Nz), halo = (5, 5, 5),
                            x = (-Lx/2, Lx/2), y = (-Ly/2, Ly/2), z,
                            topology = (Periodic, Periodic, Bounded))
 
-    # Off-center and anisotropic, so the slopes differ on every seam
-    materialize_terrain!(grid, (x, y) -> 400 * exp(-((x - 1000)^2 + (y + 500)^2 / 2) / 2000^2))
+    materialize_terrain!(grid, topography)
     return grid
 end
 
-terrain_dynamics() = CompressibleDynamics(SplitExplicitTimeDiscretization(substeps=6);
-                                          reference_potential_temperature = 300)
+terrain_dynamics(terrain_discretization=SlopeOutsideInterpolation(); options...) =
+    CompressibleDynamics(SplitExplicitTimeDiscretization(; substeps=6, options...); terrain_discretization,
+                         reference_potential_temperature = 300)
 
-function terrain_simulation(arch, closure; stop_iteration=3, boundary_conditions=NamedTuple())
-    grid = terrain_grid(arch)
-    model = AtmosphereModel(grid; dynamics=terrain_dynamics(), closure, advection=WENO(order=5), boundary_conditions)
+function terrain_simulation(arch, closure; stop_iteration=3, boundary_conditions=NamedTuple(),
+                            topography=hill, dynamics=terrain_dynamics())
+    grid = terrain_grid(arch, topography)
+    model = AtmosphereModel(grid; dynamics, closure, advection=WENO(order=5), boundary_conditions)
     constants = model.thermodynamic_constants
 
     ρᵢ(x, y, z) = adiabatic_hydrostatic_density(z, 101325, 300, 1e5, constants)
@@ -67,21 +82,50 @@ end
 momentum_flux_bcs() = (; ρu = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρu_flux)),
                          ρv = FieldBoundaryConditions(bottom=FluxBoundaryCondition(ρv_flux)))
 
-# The closures, and, last, the constructor error, which steps nothing
-const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), :halo_too_small)
+const steep_configurations =
+    ((SlopeOutsideInterpolation(), SeparateVerticalKernels()),
+     (SlopeInsideInterpolation(), ThreeSweepColumn()),
+     (AdjointPressureFlux(), ThreeSweepColumn()))
+
+# The closures, the discretizations over steep terrain, and, last, the constructor error, which steps nothing
+const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), steep_configurations...,
+                       :halo_too_small)
 
 # The case without a closure also carries the bottom momentum fluxes.
 seam_boundary_conditions(closure) = isnothing(closure) ? momentum_flux_bcs() : NamedTuple()
 
 terrain_model(arch, closure) = terrain_simulation(arch, closure; boundary_conditions = seam_boundary_conditions(closure))
 
+const forward_weight = 0.65
+
+function terrain_model(arch, (terrain_discretization, vertical_update)::Tuple)
+    dynamics = terrain_dynamics(terrain_discretization; forward_weight, vertical_update)
+    return terrain_simulation(arch, nothing; topography = steep_hill, dynamics)
+end
+
 serial_solution(closure) = host_solution(prognostic_fields(terrain_model(CPU(), closure)))
 serial_solution(::Symbol) = Solution()
 
-function test_configuration(closure, layout, serial)
-    @testset "Terrain seams with $(nameof(typeof(closure))) on $(description(layout))" begin
-        model = terrain_model(distributed_architecture(layout), closure)
+# Every rank takes the added mass, and not every rank has the slopes that need it.
+test_added_mass(model, closure, layout) = nothing
+
+function test_added_mass(model, ::Tuple, layout)
+    squared_slope = Field(KernelFunctionOperation{Center, Center, Face}(squared_slope_ccf, model.grid))
+    steep = sqrt(maximum(Array(interior(squared_slope)))) > added_mass_slope_threshold(forward_weight)
+    steep_ranks = MPI.Allreduce(Int(steep), +, layout.communicator)
+    @test 0 < steep_ranks < MPI.Comm_size(layout.communicator)
+    @test model.timestepper.substepper.steep_terrain isa SteepTerrain
+    return nothing
+end
+
+configuration_name(closure) = nameof(typeof(closure))
+configuration_name(steep::Tuple) = join((nameof(typeof(option)) for option in steep), ", ") * " over steep terrain"
+
+function test_configuration(configuration, layout, serial)
+    @testset "Terrain seams with $(configuration_name(configuration)) on $(description(layout))" begin
+        model = terrain_model(distributed_architecture(layout), configuration)
         @test model.clock.iteration == 3
+        test_added_mass(model, configuration, layout)
 
         distributed = global_solution(prognostic_fields(model))
         if is_root(layout)

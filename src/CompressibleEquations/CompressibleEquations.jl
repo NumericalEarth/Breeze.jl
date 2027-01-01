@@ -42,6 +42,10 @@ export
     ProportionalSubsteps,
     ConstantSubstepSize,
     MonolithicFirstStage,
+    AcousticVerticalUpdate,
+    SeparateVerticalKernels,
+    ThreeSweepColumn,
+    ColumnLaunchSettings,
     AcousticDampingStrategy,
     NoDivergenceDamping,
     ThermalDivergenceDamping,
@@ -66,7 +70,8 @@ using KernelAbstractions: @kernel, @index
 using Oceananigans: Oceananigans, Center, Face, CenterField, XFaceField, YFaceField, ZFaceField,
                     KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
-using Oceananigans.Grids: rnode, znode, halo_size
+using Oceananigans.Fields: AbstractField
+using Oceananigans.Grids: rnode, znode, halo_size, XDirection, YDirection
 using Oceananigans.Operators: ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
                               ∂zᶜᶜᶜ, ∂zᶜᶜᶠ, divᶜᶜᶜ
 using Oceananigans.Utils: prettysummary, launch!, KernelParameters, @apply_regionally, construct_regionally
@@ -104,7 +109,12 @@ const CompressibleModel = AtmosphereModel{<:CompressibleDynamics}
 include("compressible_density_tendency.jl")
 include("compressible_time_stepping.jl")
 include("tridiagonal_column_batches.jl")
+include("column_launches.jl")
+include("shared_layout_arrays.jl")
 include("acoustic_substepping.jl")
+include("three_sweep_acoustic_column.jl")
 include("terrain_compressible_physics.jl")
+include("adjoint_pressure_flux.jl")
+include("column_momentum_update.jl")
 
 end # module
