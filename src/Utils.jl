@@ -527,6 +527,7 @@ end
 # `maximum_registers` registers per thread, or without a limit (`nothing`). KernelAbstractions has no
 # register option; backends that support one extend this in an extension (`BreezeCUDAExt`), and
 # elsewhere the kernel is launched as usual.
-launch_with_register_limit!(backend, loop!, args, maximum_registers) = loop!(args...)
+launch_with_register_limit!(backend, loop!, args::Tuple, maximum_registers) =
+    launch_with_register_cap!(backend, loop!, maximum_registers, args)
 
 end # module Utils
