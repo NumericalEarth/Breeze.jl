@@ -20,6 +20,8 @@
 ##### The equations are those of `SeparateColumnLaunches`; the results agree to rounding.
 #####
 
+using Oceananigans.Advection: implicit_vertical_velocityᶜᶜᶠ, vertical_scheme
+using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.Operators: Az⁻¹ᶜᶜᶜ, Δr⁻¹ᵃᵃᶜ
 using Breeze.TerrainFollowingDiscretization: TerrainFollowingGrid
 
@@ -294,26 +296,114 @@ end
 #
 # 1/β and c/β take the place of the pivots and the lower diagonal of the solver's own factorization,
 # and γ that of its elimination ratios.
-@kernel function _factor_vertical_solver_from_lid!(β⁻¹, β⁻¹c, γ, a, b, c, grid, args)
+#
+# The coefficients are those of `get_coefficient` for `AcousticTridiagEntry`, with what two faces or two
+# diagonals share evaluated once.
+@kernel function _factor_vertical_solver_from_lid!(β⁻¹, β⁻¹c, γ, grid, θᴸ, Cᴸ, g, δτᵐ⁺, dᵐ⁺, sponge, dynamics, added_mass)
     i, j = @index(Global, NTuple)
     Nz = size(grid, 3)
-    γ⁺ = zero(grid)
-    @inbounds for k = Nz:-1:1
-        cᵏ = k < Nz ? get_coefficient(i, j, k, grid, c, nothing, ZDirection(), args...) : zero(grid)
-        aᵏ⁻ = k > 1 ? get_coefficient(i, j, k-1, grid, a, nothing, ZDirection(), args...) : zero(grid)
-        bᵏ = get_coefficient(i, j, k, grid, b, nothing, ZDirection(), args...)
-        r = 1 / (bᵏ - cᵏ * γ⁺)
-        γ⁺ = aᵏ⁻ * r
-        β⁻¹[i, j, k] = r
-        β⁻¹c[i, j, k] = cᵏ * r
-        γ[i, j, k] = γ⁺
+    ς = inverse_stretching(i, j, grid)
+    # under its own name: a CPU kernel keeps the value of a reassigned argument for its next column
+    column_mass = column_added_mass(i, j, grid, added_mass)
+    δτ² = δτᵐ⁺^2
+
+    @inbounds begin
+        # Of the cell above the face and of the face itself
+        Δz⁻¹⁺ = inverse_center_spacing(i, j, Nz, grid, ς)
+        C⁺ = Cᴸ[i, j, Nz]
+        θ⁺ = zero(grid)
+        θᵏ = ℑbzᵃᵃᶠ(i, j, Nz, grid, θᴸ)
+        γ⁺ = zero(grid)
+
+        for k = Nz:-1:2
+            Δz⁻¹ᶠ = inverse_face_spacing(i, j, k, grid, ς)
+            Δz⁻¹⁻ = inverse_center_spacing(i, j, k-1, grid, ς)
+            C⁻ = Cᴸ[i, j, k-1]
+            θ⁻ = ℑbzᵃᵃᶠ(i, j, k-1, grid, θᴸ)
+            qᵈ = AtmosphereModels.dynamics_mass_fractionᶜᶜᶠ(i, j, k, grid, dynamics)
+            κ = added_mass_ratio(i, j, k, grid, column_mass)
+
+            # Pressure, buoyancy and damping through the cells above and below the face
+            P⁺ = with_added_mass(δτ² * C⁺ * Δz⁻¹⁺ * Δz⁻¹ᶠ, κ)
+            P⁻ = with_added_mass(δτ² * C⁻ * Δz⁻¹⁻ * Δz⁻¹ᶠ, κ)
+            B⁺ = δτ² * g * Δz⁻¹⁺ / 2
+            B⁻ = δτ² * g * Δz⁻¹⁻ / 2
+            D⁺ = dᵐ⁺ * Δz⁻¹⁺ * Δz⁻¹ᶠ
+            D⁻ = dᵐ⁺ * Δz⁻¹⁻ * Δz⁻¹ᶠ
+
+            # The lid above face Nz has no momentum
+            cᵏ = k < Nz ? - qᵈ * (P⁺ * θ⁺ + B⁺) - D⁺ : zero(grid)
+            aᵏ⁻ = - qᵈ * (P⁻ * θ⁻ - B⁻) - D⁻
+            bᵏ = 1 + qᵈ * (θᵏ * (P⁺ + P⁻) + B⁺ - B⁻) + D⁺ + D⁻ + sponge_term_diag(i, j, k, grid, sponge, δτᵐ⁺)
+
+            r = 1 / (bᵏ - cᵏ * γ⁺)
+            γ⁺ = aᵏ⁻ * r
+            β⁻¹[i, j, k] = r
+            β⁻¹c[i, j, k] = cᵏ * r
+            γ[i, j, k] = γ⁺
+
+            Δz⁻¹⁺ = Δz⁻¹⁻
+            C⁺ = C⁻
+            θ⁺ = θᵏ
+            θᵏ = θ⁻
+        end
     end
 end
 
-function factor_vertical_system!(::ThreeSweepColumn, solver, args...)
+function factor_vertical_system!(column_solve::ThreeSweepColumn, solver, args...)
     grid = solver.grid
-    launch!(architecture(grid), grid, :xy, _factor_vertical_solver_from_lid!,
-            solver.factors.β, solver.factors.a, solver.t, solver.a, solver.b, solver.c, grid, args)
+    launch_column_sweeps!(column_solve, architecture(grid), grid, _factor_vertical_solver_from_lid!,
+                          solver.factors.β, solver.factors.a, solver.t, grid, args...)
+    return nothing
+end
+
+# The system of the implicit vertical advection, from the ground up, with the coefficients of Oceananigans'
+# `implicit_advection_diagonal` and its neighbors for a field at cell centers: first-order upwind with
+# the part wⁱ of the vertical velocity that the explicit advection leaves out. What crosses a face
+# enters the rows of the two cells it separates and is evaluated once. No flux crosses the end faces.
+@kernel function _factor_implicit_advection_from_ground!(β, a, t, grid, advection, w, ρ, Δτ)
+    i, j = @index(Global, NTuple)
+    Nz = size(grid, 3)
+    scheme = vertical_scheme(advection)
+    td = time_discretization(scheme)
+    ς = inverse_stretching(i, j, grid)
+
+    @inbounds begin
+        ρᵏ = ρ[i, j, 1]
+        ρ⁻ = ρᵏ
+        ρwⁱ⁻ = zero(grid) # through the face below cell k
+        c⁻ = zero(grid)   # the entry of cell k in the row of the cell below
+        β⁻ = one(grid)
+
+        for k = 1:Nz
+            ρ⁺ = k < Nz ? ρ[i, j, k+1] : ρᵏ
+            ρwⁱ⁺ = k < Nz ? (ρᵏ + ρ⁺) / 2 * implicit_vertical_velocityᶜᶜᶠ(i, j, k+1, grid, scheme, td, w) : zero(grid)
+            Δτ_Δz = Δτ * inverse_center_spacing(i, j, k, grid, ς)
+
+            aᵏ⁻ = - Δτ_Δz * max(0, ρwⁱ⁻) / ρ⁻
+            tᵏ = c⁻ / β⁻
+            β⁻ = 1 + Δτ_Δz * (max(0, ρwⁱ⁺) - min(0, ρwⁱ⁻)) / ρᵏ - aᵏ⁻ * tᵏ
+            c⁻ = Δτ_Δz * min(0, ρwⁱ⁺) / ρ⁺
+
+            β[i, j, k] = β⁻
+            if k > 1
+                a[i, j, k-1] = aᵏ⁻
+                t[i, j, k] = tᵏ
+            end
+
+            ρ⁻ = ρᵏ
+            ρᵏ = ρ⁺
+            ρwⁱ⁻ = ρwⁱ⁺
+        end
+    end
+end
+
+function factor_implicit_advection_system!(column_solve::ThreeSweepColumn, model, substepper, advection, Δτ)
+    grid = model.grid
+    solver = substepper.implicit_advection_solver
+    launch_column_sweeps!(column_solve, architecture(grid), grid, _factor_implicit_advection_from_ground!,
+                          solver.factors.β, solver.factors.a, solver.t,
+                          grid, advection, substepper.vertical_velocity_cache, substepper.density_cache, Δτ)
     return nothing
 end
 

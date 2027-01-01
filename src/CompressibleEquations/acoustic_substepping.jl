@@ -3136,7 +3136,10 @@ end
 # implicit solver's own coefficients with the arguments `implicit_step!` passes.
 factor_implicit_advection!(model, substepper, advection, Δτ) = nothing
 
-function factor_implicit_advection!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, Δτ)
+factor_implicit_advection!(model, substepper, advection::AdaptiveImplicitVerticalAdvection, Δτ) =
+    factor_implicit_advection_system!(substepper.column_solve, model, substepper, advection, Δτ)
+
+function factor_implicit_advection_system!(column_solve, model, substepper, advection, Δτ)
     field = substepper.density_potential_temperature_predictor
     args = implicit_step_solver_arguments(field, nothing, nothing, nothing, model.clock, fields(model),
                                           Δτ, advection, substepper.vertical_velocity_cache, substepper.density_cache)
