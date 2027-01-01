@@ -202,6 +202,12 @@ jobs:
               TEST_ARGS+=(--jobs=$(($(nproc) - 1)))
           fi
 
+          if [[ ${{ matrix.os }} != ubuntu-* ]]; then
+              # Doctests and quality assurance tests don't need a GPU, and are mostly
+              # platform independent, let's run them only on Ubuntu runners.
+              TEST_ARGS+=(!doctests !quality_assurance)
+          fi
+
           if [[ ${{ runner.os }} == "macOS" ]]; then
               # On macOS runners, `Metal.functional()` returns `false` because the GPU is
               # virtualised, but we should be able to actually use it anyway.
