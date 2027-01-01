@@ -438,3 +438,6 @@ end
 # The condensate of the water a subgrid distribution distributes with P3 (vapor and cloud liquid) is its cloud liquid,
 # which P3 relaxes toward saturation over liquid; P3's ice and rain are not distributed
 @inline Diagnostics.condensate_phase_equilibrium(::PredictedParticlePropertiesMicrophysics) = WarmPhaseEquilibrium()
+
+# Note: prognostic_field_names is implemented in p3_microphysical_state.jl to extend
+# AtmosphereModels.prognostic_field_names

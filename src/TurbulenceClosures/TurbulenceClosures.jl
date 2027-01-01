@@ -29,7 +29,7 @@ export TKEBasedTurbulenceClosure,
 
 using Adapt: Adapt, adapt
 using Base.ScopedValues: ScopedValue
-using DocStringExtensions: TYPEDEF
+using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans

@@ -120,6 +120,9 @@ rescale_boundary_scalars!(model) =
     rescale_boundary_scalars!(model.timestepper.substepper.boundary_density_increments, model,
                               prognostic_fields(model), scalar_prognostic_names(model))
 
+# The scalar fluxes and their implicit solves do not carry the dry mass imposed by wall
+# relaxation. Scale every scalar density by the same ratio as dry density, preserving the
+# transported mixing ratios without prescribing a wall value for each cloud species.
 rescale_boundary_scalars!(::Nothing, model, prognostic, names) = nothing
 
 function rescale_boundary_scalars!(δρ, model, prognostic, names)

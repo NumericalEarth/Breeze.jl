@@ -234,6 +234,16 @@ refresh_stage_linearization!(::AcousticRungeKutta3, substepper, model) = prepare
 # The round-off treatment of the acoustic loop's recovery of the full state, given the stage's.
 acoustic_loop_rounding(timestepper, rounding) = rounding
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Run one stage of an acoustically substepped time stepper, over the interval `β * Δt`: complete
+the slow tendencies built by `update_state!`, then execute the linearized-acoustic substep loop,
+then update remaining scalars, then take the vertically implicit solves of the stage. The stage's updates are
+rounded with the round-off treatment `rounding`.
+With `PostLoopScalarTendencies` the scalar tendencies are rebuilt between the loop and the
+scalar update, and `callbacks` with a `TendencyCallsite` fire again on them.
+"""
 function acoustic_rk3_substep!(model::AtmosphereModel, Δt, β, rounding = RoundToNearest(), callbacks = ())
     ts = model.timestepper
     substepper = ts.substepper

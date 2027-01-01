@@ -38,6 +38,14 @@ read from Table 1 at the ice bracket, and
     return cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ, below_freezing, qʷⁱ)
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Ice sweep-out of cloud water, gated by `temperature_active`. Below freezing the
+collected water rimes onto the ice; above freezing it is shed as rain. Both use
+the same kernel, so they differ only in the gate and in what the caller does with
+the result — see [`cloud_riming_rate`](@ref) and [`cloud_warm_collection_rate`](@ref).
+"""
 @inline function cloud_collection_mass_rate(p3, qᶜˡ, qⁱ, nⁱ, Fᶠ, ρᶠ, ρ,
                                             temperature_active,
                                             qʷⁱ = zero(typeof(qⁱ)),

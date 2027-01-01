@@ -17,7 +17,42 @@ end
 ##### Phase 2: Ice aggregation
 #####
 
-# Aggregation removes ice number but conserves ice mass.
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute ice self-collection (aggregation) rate using proper collision kernel.
+
+Ice particles collide and stick together, reducing number concentration
+without changing total mass. The collision kernel is:
+
+```math
+K(D_1, D_2) = E^{ii} × \\frac{π}{4}(D_1 + D_2)^2 × |\\mathbb{W}_1 - \\mathbb{W}_2|
+```
+
+The number tendency is:
+
+```math
+\\frac{dn^i}{dt} = -\\frac{ρ}{2} ∫∫ K(D_1, D_2) N'(D_1) N'(D_2) dD_1 dD_2
+```
+
+The ρ factor converts the volumetric collision kernel [m³/s] to the
+mass-specific number tendency [1/kg/s] when nⁱ is in [1/kg].
+
+The sticking efficiency ``E^{ii}`` increases with temperature (more sticky near 0°C).
+See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
+
+# Arguments
+- `p3`: P3 microphysics scheme (provides parameters)
+- `qⁱ`: Ice mass fraction [kg/kg]
+- `nⁱ`: Ice number concentration [1/kg]
+- `T`: Temperature [K]
+- `Fᶠ`: Rime fraction [-]
+- `ρᶠ`: Rime density [kg/m³]
+- `ρ`: Air density [kg/m³]
+
+# Returns
+- Rate of ice number loss [1/kg/s] (positive magnitude; sign applied in tendency assembly)
+"""
 @inline function ice_aggregation_rate(p3, qⁱ, nⁱ, T, Fᶠ, ρᶠ, ρ, qʷⁱ = zero(typeof(qⁱ)),
                                       lookups = p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, ρᶠ, ρ))
     FT = typeof(qⁱ)

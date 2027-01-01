@@ -146,6 +146,17 @@ end
 #####
 
 # The closure exchanges halos across regions before the explicit update and between implicit solves.
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Apply an SSP RK3 substep with coefficient ``α``:
+```math
+u^{(m)} = (1 - α) u^{(0)} + α \\left[ u^{(m-1)} + Δt \\, G \\right]
+```
+where ``u^{(0)}`` is stored in the time stepper, ``u^{(m-1)}`` is the current field value,
+and ``G`` is the current tendency. The sum is rounded by the time stepper's round-off treatment
+(see [`StochasticRounding`](@ref Breeze.RoundingTreatments.StochasticRounding)). The vertically implicit solves follow.
+"""
 function ssp_rk3_substep!(model, Δt, α, save_initial=Val(false))
     kernel_Δt = kernel_time_step(model.grid.architecture, model.grid, Δt)
     closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
@@ -236,6 +247,13 @@ function sediment_stage_fields!(model, Δt)
     return nothing
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Apply the vertically-implicit solve of the prognostic `u` named `name` over `Δt`: the
+first-order upwind remainder of adaptive implicit vertical advection and the vertically-implicit
+closure diffusion, in one tridiagonal system. A no-op when the time stepper has no implicit solver.
+"""
 function implicit_stage_step!(model, name, u, Δt)
     # The implicit solve must carry the reference density whenever it runs at all: the
     # diffusion half is mass-flux weighted for the z-Center prognostics, and adaptive implicit

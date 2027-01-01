@@ -2,7 +2,31 @@
 ##### Ice nucleation (deposition and immersion freezing)
 #####
 
-# Deposition nucleation requires supersaturation over ice.
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute ice nucleation rate from deposition/condensation freezing.
+
+New ice crystals nucleate when temperature is below a threshold and the air
+is supersaturated with respect to ice. Uses [Cooper (1986)](@cite Cooper1986).
+The process acts in the fraction of the cell at or above the threshold of ice
+supersaturation: that of the subgrid `distribution`, or, where `distribution` is
+`nothing`, the whole cell or none of it, by its grid-mean vapor.
+
+# Arguments
+- `p3`: P3 microphysics scheme (provides parameters)
+- `T`: Temperature [K]
+- `qᵛ`: Grid-mean vapor mass fraction [kg/kg]
+- `qᵛ⁺ⁱ`: Saturation vapor mass fraction over ice [kg/kg]
+- `nⁱ`: Current ice number concentration [1/kg]
+- `ρ`: Air density [kg/m³]
+- `distribution`: Subgrid distribution of the cell, or `nothing`
+- `qᵛ⁺ˡ`: Saturation vapor mass fraction over liquid [kg/kg]
+
+# Returns
+- Tuple `(nucleated_mass_rate, nucleated_number_rate, fraction)`: mass rate [kg/kg/s],
+  number rate [1/kg/s] and nucleating fraction of the cell
+"""
 @inline function deposition_nucleation_rate(p3, T, qᵛ, qᵛ⁺ⁱ, nⁱ, ρ, distribution, qᵛ⁺ˡ)
     FT = typeof(T)
     parameters = p3.process_rates

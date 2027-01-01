@@ -287,6 +287,10 @@ end
 transport_density_accumulator_storage(substepper, storage, grid, U⁰, fold, s) =
     transport_density_accumulator_storage(storage, grid, U⁰, fold, s)
 
+# The accumulators of the transport density tendency of stages 2 to s. Stage 2's is written when
+# stage 1 is assembled and read when stage 2 is, just before the dry density's assembly keeps ΔY₁
+# in `U⁰`, which nothing uses until then when the dry density forms its increments in the
+# assembly. So the two share storage.
 function transport_density_accumulator_storage(::AccumulatorStorage, grid, U⁰, fold, s)
     second = fold ? U⁰.ρᵈ : CenterField(grid)
     return (second, ntuple(_ -> CenterField(grid), s - 2)...)

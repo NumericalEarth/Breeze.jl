@@ -146,7 +146,23 @@ end
                                     ρᵗʰ = adjusted_density)
 end
 
-# External forcing of vapor excess at fixed vapor is -∂ₜqᵛ⁺.
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Externally driven change in the vapor excess over a surface with saturation specific
+humidity `qᵛ⁺`, at fixed vapor, with the slope of the model's saturation vapor pressure over `surface`,
+
+```math
+-∂ₜqᵛ⁺ = -(dqᵛ⁺ / dT) ∂ₜT + qᵛ⁺ ∂ₜp / p ,
+```
+
+since ``qᵛ⁺ ∝ 1/p`` at fixed temperature and composition. In adiabatic ascent the
+pressure term offsets about a fifth of the cooling term. Over liquid, this forcing
+drives diffusional growth and, with [`PrognosticVaporExcess`](@ref), the prognostic
+``δqᵛ⁺ˡ``; over both surfaces it adds to the vapor excess available to the
+saturation-adjustment caps in `limit_vapor_rates`. Resolved vapor transport,
+turbulent mixing, radiation, and user forcing are omitted.
+"""
 @inline function external_vapor_excess_forcing(qᵛ⁺, surface, T, P, temperature_tendency,
                                                pressure_tendency, constants, arithmetic = IEEEArithmetic())
     # ∂qᵛ⁺/∂T at fixed pressure and composition, with the model's saturation vapor pressure over `surface`
@@ -336,6 +352,13 @@ end
             ice_liquid_coupling, ξˡ, ξⁱ, ℒˡ, ℒⁱ, Rᵛ, qⁱ_total, Fˡ)
 end
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Compute cloud, rain, and ice diffusional growth rates using a shared
+semi-analytic saturation adjustment, in the `SCF = SPF = 1` limit; the subgrid
+cloud/precipitation fraction framework is handled separately.
+"""
 @inline function coupled_saturation_adjustment_rates(p3, qᶜˡ, qʳ, nʳ, qⁱ, qʷⁱ, nⁱ,
                                                      qᵛ, qᵛ⁺ˡ, qᵛ⁺ⁱ, Fᶠ, ρᶠ, T, P, ρ,
                                                      constants, transport, q,
@@ -537,6 +560,14 @@ end
 # ωˡ = 1 / τ with τ the condensation timescale of the cloud droplets. Rain is not condensate that the subgrid condensation acts
 # on and is not included. The same εˡ and ξˡ drive `coupled_saturation_adjustment_rates`.
 
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return the phase relaxation rates `(; ωˡ, ωⁱ, ωᶜ, ωʷⁱ, ωᵈⁱ)` [s⁻¹] of P3 at density `ρ`, microphysical state
+`ℳ` and thermodynamic state `𝒰`: the coefficients of the vapor excess in the condensation rate
+of cloud liquid (``ωˡ = 4π Dᵛ Nᶜˡ r̄ / ξˡ`` with [`DiffusionalGrowthRelaxation`](@ref)) and the deposition rate
+of ice (``ωⁱ = ωᵈⁱ + ωʷⁱ``, of the dry ice and of its liquid coating), and their sum ``ωᶜ = ωˡ + ωⁱ``.
+"""
 @inline function p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants)
     T = temperature(𝒰, constants)
     ρᵗʰ = density(𝒰, constants, T)
