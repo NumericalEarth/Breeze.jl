@@ -117,10 +117,16 @@ end
 end
 
 # The extrema of the deviations from cᵢ of the edge values and of the remainder p̃ = cᵢ - κ (e⁻ + e⁺), with one more
-# direction, of unit offsets (a, b, d), taken in
+# direction, of unit offsets (a, b, d), taken in. They stay as they are where the scalar varies too little for the
+# direction to matter: with r the largest |c - cᵢ| over the two cells on either side, the third-order candidates of
+# WENO5 lie within 3r/2 of cᵢ, hence the edge values, which are convex combinations of them, and p̃ lies within 2κ
+# times as far. The margin covers the rounding of the reconstructions and the ε₂ of the limiter.
 @inline function deviation_extrema(i, j, k, (a, b, d), scheme, c, cᵢ, lo, hi, κ)
-    @inbounds e⁻, e⁺ = edge_deviations(scheme, c[i - 2a, j - 2b, k - 2d], c[i - a, j - b, k - d], cᵢ,
-                                       c[i + a, j + b, k + d], c[i + 2a, j + 2b, k + 2d])
+    @inbounds c₁, c₂, c₄, c₅ = c[i - 2a, j - 2b, k - 2d], c[i - a, j - b, k - d], c[i + a, j + b, k + d], c[i + 2a, j + 2b, k + 2d]
+    r = max(abs(c₁ - cᵢ), abs(c₂ - cᵢ), abs(c₄ - cᵢ), abs(c₅ - cᵢ))
+    margin = 8 * max(1, 2κ) * r / 5 + 32 * eps(cᵢ) + 2 * convert(typeof(cᵢ), _ε₂)
+    (cᵢ - scheme.bounds.minimum_value > margin) & (scheme.bounds.maximum_value - cᵢ > margin) && return lo, hi
+    e⁻, e⁺ = edge_deviations(scheme, c₁, c₂, cᵢ, c₄, c₅)
     p̃ = -κ * (e⁻ + e⁺)
     return min(lo, e⁻, e⁺, p̃), max(hi, e⁻, e⁺, p̃)
 end
