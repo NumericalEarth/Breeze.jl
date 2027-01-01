@@ -105,7 +105,7 @@ jobs:
         id: gpumon
         background: true
         continue-on-error: true
-        run: nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.free,memory.total,utilization.memory --format=csv,noheader -l 20
+        run: nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.free,memory.total,utilization.memory,power.draw,power.limit,clocks.sm,clocks.max.sm --format=csv,noheader -l 20
       - name: Build documentation
         shell: bash
         timeout-minutes: 150
