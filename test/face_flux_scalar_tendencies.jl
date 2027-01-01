@@ -62,6 +62,14 @@ end
     @test build isa FaceFluxScalarTendencies
     Ga, Gb = built_tendencies(model, build)
     Gaʳ, Gbʳ = built_tendencies(model, add_scalar_tendency!)
+
+    # The limiter leaves out reconstructions that cannot change it, and is that of Oceananigans: its kernel,
+    # compiled apart, rounds one unit in the last place differently in a few cells
+    θ = model.advection.ρa.bounds.reconstruction_limiter
+    Oceananigans.Advection.update_advection!(model.advection, model)
+    θ_off_bounds = Array(parent(θ))
+    Oceananigans.Advection.update_bounds_preserving_limiter!(model.advection.ρa, model.grid, model.tracers.ρa, nothing, nothing)
+    @test maximum(abs, Array(parent(θ)) .- θ_off_bounds) ≤ 4 * eps(FT)
     tracer_specific_to_density!(model)
 
     # The two contract their multiply-adds differently
