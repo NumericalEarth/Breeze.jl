@@ -1,7 +1,10 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: add_scalar_tendency!, compute_scalar_tendencies!, total_density, transport_velocities,
+using Breeze.AtmosphereModels: add_scalar_tendency!, advecting_momentum, compute_momentum_tendencies!, compute_scalar_tendencies!,
+                               compute_x_momentum_tendency!, compute_y_momentum_tendency!, compute_z_momentum_tendency!,
+                               continuity_density, horizontal_momentum_tendency_kernel_parameters, slow_dynamics,
+                               specific_prognostic_moisture, total_density, transport_velocities,
                                tracer_density_to_specific!, tracer_specific_to_density!
 using Breeze.Advection: _compute_limiter_where_needed!, _compute_scalar_mass_fluxes!, face_parameters
 using Breeze.TimeSteppers: FaceFluxScalarTendencies, post_loop_scalar_tendency_kernel
@@ -151,4 +154,46 @@ end
     Fˢ = fluxes(nothing)
     @test all(map((F, S) -> distance(F, S) < 4, fluxes(scheme), Fˢ))
     @test any(map((F, S) -> distance(F, S) > 1000, fluxes(thin), Fˢ))
+end
+
+# The launches of the momentum tendencies pass the locations of their fields, on which the interior depends
+@testset "Interior and shell launches of the momentum tendencies [$FT]" for FT in test_float_types()
+    Oceananigans.defaults.FloatType = FT
+    model = face_flux_test_model(FT, :terrain)
+    grid = model.grid
+    arch = Oceananigans.Architectures.architecture(grid)
+    # Winds of both signs at the grid scale, so that stencils from either side reach every wall
+    for (n, U) in enumerate((model.velocities..., model.momentum...))
+        noise = [FT(sin(13i + 78j + 38k + n)) for i in axes(parent(U), 1), j in axes(parent(U), 2), k in axes(parent(U), 3)]
+        copyto!(parent(U), noise)
+    end
+
+    model_fields = Oceananigans.fields(model)
+    G = model.timestepper.Gⁿ
+    tendencies() = map(G -> Array(interior(G)), (G.ρu, G.ρv, G.ρw))
+    compute_momentum_tendencies!(model, model_fields)
+    split = tendencies()
+
+    advection = model.advection.momentum
+    args = (continuity_density(model.dynamics), advection, model.velocities, model.closure, model.closure_fields,
+            advecting_momentum(model), model.coriolis, model.clock, model_fields)
+    dynamics = slow_dynamics(model.timestepper, model.dynamics)
+    u_parameters, v_parameters = horizontal_momentum_tendency_kernel_parameters(model)
+    w_args = (args..., model.forcing.ρw, dynamics, model.formulation, model.temperature, specific_prognostic_moisture(model),
+              model.microphysics, model.microphysical_fields, model.thermodynamic_constants)
+
+    function launched(scheme)
+        foreach(G -> fill!(parent(G), 0), (G.ρu, G.ρv, G.ρw))
+        launch_advection_kernel!(arch, grid, u_parameters, (Face(), Center(), Center()), scheme,
+                                 compute_x_momentum_tendency!, G.ρu, (args..., model.forcing.ρu, dynamics))
+        launch_advection_kernel!(arch, grid, v_parameters, (Center(), Face(), Center()), scheme,
+                                 compute_y_momentum_tendency!, G.ρv, (args..., model.forcing.ρv, dynamics))
+        launch_advection_kernel!(arch, grid, :xyz, (Center(), Center(), Face()), scheme, compute_z_momentum_tendency!, G.ρw, w_args)
+        return tendencies()
+    end
+
+    distance(a, b) = maximum(abs, a .- b) / (eps(FT) * maximum(abs, b))
+    single = launched(nothing)
+    @test all(map((a, b) -> distance(a, b) < 20, split, single))
+    @test all(map((a, b) -> distance(a, b) > 1000, launched(WENO(FT; order=3)), single)) # a shell one cell too thin
 end
