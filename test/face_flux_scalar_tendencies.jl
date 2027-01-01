@@ -5,8 +5,9 @@ using Breeze.AtmosphereModels: add_scalar_tendency!, compute_scalar_tendencies!,
                                tracer_density_to_specific!, tracer_specific_to_density!
 using Breeze.TimeSteppers: FaceFluxScalarTendencies, post_loop_scalar_tendency_kernel
 using Oceananigans
-using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization
+using Oceananigans.Advection: AdaptiveVerticallyImplicitDiscretization, explicit_velocity_scaleᶜᶜᶠ
 using Oceananigans.Operators: Vᶜᶜᶜ
+using Oceananigans.TimeSteppers: time_discretization
 using Test
 
 function face_flux_test_grid(FT, kind; x=(0, 8000), z=(0, 6000))
@@ -20,8 +21,8 @@ end
 
 # One scalar with sharp edges at both of its bounds, where the limiter acts, and one without bounds
 function face_flux_test_model(FT, kind)
-    time_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.5)
-    scalar_advection = (ρθ = WENO(FT; order=5), ρa = WENO(FT; order=5, bounds=(0, 1), time_discretization), ρb = WENO(FT; order=5))
+    vertical_discretization = AdaptiveVerticallyImplicitDiscretization(FT; cfl=0.02)
+    scalar_advection = (ρθ = WENO(FT; order=5), ρa = WENO(FT; order=5, bounds=(0, 1), time_discretization=vertical_discretization), ρb = WENO(FT; order=5))
     model = AtmosphereModel(face_flux_test_grid(FT, kind); dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization()),
                             tracers = (:ρa, :ρb), momentum_advection = WENO(FT; order=5), scalar_advection,
                             timestepper = :MultirateInfinitesimalStep)
@@ -48,8 +49,10 @@ end
     mass(c) = sum(Float64.(Array(interior(Field(V * c)))))
     initial_mass = map(mass, model.tracers)
 
-    # The vertical Courant number passes the explicit limit, so the split is active
+    # The vertical Courant number passes the explicit limit, so that the split is active
     foreach(_ -> time_step!(model, 20), 1:3)
+    @test minimum(KernelFunctionOperation{Center, Center, Face}(explicit_velocity_scaleᶜᶜᶠ, model.grid, model.advection.ρa,
+                                                               time_discretization(model.advection.ρa), model.velocities.w)) < 1
 
     for name in (:ρa, :ρb)
         @test mass(model.tracers[name]) ≈ initial_mass[name] rtol = 100 * eps(FT)
@@ -58,23 +61,22 @@ end
     @test minimum(model.advection.ρa.bounds.reconstruction_limiter) < 1/2
 
     tracer_density_to_specific!(model)
+    Oceananigans.Advection.update_advection!(model.advection, model)
     build = post_loop_scalar_tendency_kernel(model.timestepper, model)
     @test build isa FaceFluxScalarTendencies
     Ga, Gb = built_tendencies(model, build)
     Gaʳ, Gbʳ = built_tendencies(model, add_scalar_tendency!)
 
-    # The limiter leaves out reconstructions that cannot change it, and is that of Oceananigans: its kernel,
-    # compiled apart, rounds one unit in the last place differently in a few cells
-    θ = model.advection.ρa.bounds.reconstruction_limiter
-    Oceananigans.Advection.update_advection!(model.advection, model)
-    θ_off_bounds = Array(parent(θ))
+    # The limiter of Oceananigans gives the same tendency. θ itself is sensitive to rounding next to a bound, where
+    # the limited values are not.
     Oceananigans.Advection.update_bounds_preserving_limiter!(model.advection.ρa, model.grid, model.tracers.ρa, nothing, nothing)
-    @test maximum(abs, Array(parent(θ)) .- θ_off_bounds) ≤ 4 * eps(FT)
+    Gaᵒ, _ = built_tendencies(model, build)
     tracer_specific_to_density!(model)
 
     # The two contract their multiply-adds differently
     @test maximum(abs, Gaʳ) > 0
     @test maximum(abs, Ga .- Gaʳ) ≤ 200 * eps(FT) * maximum(abs, Gaʳ)
+    @test maximum(abs, Ga .- Gaᵒ) ≤ 200 * eps(FT) * maximum(abs, Gaʳ)
     @test Gb == Gbʳ # without bounds, the same kernel
 end
 
