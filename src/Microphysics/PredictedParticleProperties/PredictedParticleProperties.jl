@@ -48,6 +48,8 @@ export
     # Main scheme type
     PredictedParticlePropertiesMicrophysics,
     GridMeanCondensation,
+    UniformVaporDecay,
+    ExcessWeightedVaporDecay,
     SubgridCondensation,
     P3Microphysics,
     P3MicrophysicalState,

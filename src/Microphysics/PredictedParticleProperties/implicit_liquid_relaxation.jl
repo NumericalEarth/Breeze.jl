@@ -37,9 +37,13 @@
 # rates are (`compute_p3_process_rates`): that budget would cap them again.
 #
 # Activation relaxes the droplet number toward the activated number over the activation time
-# scale, with the seed mass of the activated droplets, as a third channel of the same relaxation:
-# its share of the decaying excess is ωᵃ / (εˡ + εʳ + ωᵃ). Its target is capped by the aerosol
-# available, so it asks for no more than the reservoir holds.
+# scale, with the seed mass of the activated droplets, as a third channel of the same relaxation.
+# Its target is capped by the aerosol available, so it asks for no more than the reservoir holds.
+# It takes the seed mass of the droplets still to activate from the vapor, not the vapor excess.
+# How the channels slow one another is the `vapor_decay` option (`liquid_relaxation_decays`):
+# `UniformVaporDecay` adds the whole coefficient ωᵃ to the decay of all, as if activation relaxed
+# the whole excess; `ExcessWeightedVaporDecay` weights it by the share of the excess that the
+# seed mass is.
 #
 # Ice deposition, the liquid coating of ice and ice nucleation are left to the explicit rates and
 # their caps in `limit_ice_vapor_rates`. Where ice shares the vapor, the liquid and ice exchange
@@ -196,13 +200,17 @@ so the relaxation keeps its bounds.
     saturation_excess = vapor_excess + ξˡ * max(0, c̃)
     cloud_excess = liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ, p3.arithmetic) - c̃
     # Activation relaxes toward its own target (`implicit_cloud_droplet_activation`) at its own
-    # rate ωᵃ, drawing on the same vapor excess as cloud growth and rain: activation, cloud and
-    # rain are channels of one backward-Euler relaxation of the vapor, which decays over the
-    # stage as x⁺ = x / (1 + Δt (εᶜˡ + εʳ + ωᵃ)). Each channel takes ωᵢ xᵢ / (1 + Δt Σω) of its own
-    # excess, so that together they do not carry the vapor past saturation for any stage interval.
-    # Activation alone over the stage is ωᵃ xᵃ / (1 + Δt ωᵃ); the shared decay replaces its
-    # denominator. A channel that does not act (no supersaturation, or no seed to add) does not
-    # slow the others.
+    # rate ωᵃ, drawing on the same vapor as cloud growth and rain: activation, cloud and rain are
+    # channels of one implicit relaxation. Each channel takes ωᵢ xᵢ / Dᵢ of its own excess xᵢ
+    # (the vapor excess over ξˡ for cloud that grows and for rain, the seed mass of the droplets
+    # still to activate for activation), with the decays Dᵢ of `liquid_relaxation_decays`, so
+    # that together they do not carry the vapor past saturation for any stage interval.
+    # Activation alone over the stage is ωᵃ xᵃ / (1 + Δt ωᵃ); its decay replaces that denominator.
+    # With `UniformVaporDecay` all share Dᵢ = 1 + Δt (εᶜˡ + εʳ + ωᵃ), the decay of a vapor excess
+    # that activation relaxed whole, although it takes only its seed mass: a channel that does
+    # not act (no supersaturation, or no seed to add) does not slow the others, and one that acts
+    # at all slows them by its whole coefficient. With `ExcessWeightedVaporDecay` a channel
+    # slows the others by the share of the excess that it takes.
     #
     # The droplets that activation seeds grow over the same stage: the cloud channel relaxes at
     # the coefficient of the droplets the stage leaves, its cloud and the seeds, not at that of
@@ -213,13 +221,21 @@ so the relaxation keeps its bounds.
     activation = implicit_cloud_droplet_activation(p3.aerosol, p3, Δt, c̃, stage.nᶜˡ, ℳ,
                                                    qᵛ⁺ˡ + vapor_excess, qᵛ⁺ˡ, ξˡ, T, ρ)
     ωᵃ = ifelse(activation.mass > 0, activation.relaxation, zero(FT))
-    activation_share = divide(p3.arithmetic, 1 + Δt * ωᵃ, 1 + Δt * (cloud_relaxation + rain_relaxation + ωᵃ))
-    cloud_relaxation = seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share,
+    # The seed mass of the droplets still to activate: `activation.mass` is the rate
+    # ωᵃ xᵃ / (1 + Δt ωᵃ) of activation alone.
+    activation_excess = divide(p3.arithmetic, activation.mass * (1 + Δt * activation.relaxation), activation.relaxation)
+    vapor_decay = p3.conditioning.vapor_decay
+    decay = liquid_relaxation_decays(vapor_decay, Δt, cloud_relaxation, rain_relaxation, ωᵃ,
+                                     cloud_excess, rain_excess, activation_excess, p3.arithmetic)
+    activation_share = divide(p3.arithmetic, 1 + Δt * ωᵃ, decay.activation)
+    seeded = stage_cloud_relaxes(vapor_decay, activation, vapor_excess, c̃)
+    cloud_relaxation = seeded_cloud_relaxation(p3, cloud_relaxation, seeded, activation, activation_share,
                                                c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
-    shared_decay = 1 + Δt * (cloud_relaxation + rain_relaxation + ωᵃ)
-    cloud_rate = divide(p3.arithmetic, cloud_relaxation * cloud_excess, shared_decay)
-    rain_rate = divide(p3.arithmetic, rain_relaxation * rain_excess, shared_decay)
-    activation_share = divide(p3.arithmetic, 1 + Δt * ωᵃ, shared_decay)
+    decay = liquid_relaxation_decays(vapor_decay, Δt, cloud_relaxation, rain_relaxation, ωᵃ,
+                                     cloud_excess, rain_excess, activation_excess, p3.arithmetic)
+    cloud_rate = divide(p3.arithmetic, cloud_relaxation * cloud_excess, decay.cloud)
+    rain_rate = divide(p3.arithmetic, rain_relaxation * rain_excess, decay.rain)
+    activation_share = divide(p3.arithmetic, 1 + Δt * ωᵃ, decay.activation)
     activation = (; mass = activation.mass * activation_share, number = activation.number * activation_share)
 
     # Tiny rain in subsaturated air: the backstop of the explicit rates (no target)
@@ -251,13 +267,57 @@ so the relaxation keeps its bounds.
             coat_evap = liquid_rates.coat_evap)
 end
 
+# The decay `Dᵢ` that divides the rate `ωᵢ xᵢ` of each channel of the implicit liquid relaxation:
+# cloud (`εᶜˡ`, `cloud_excess`), rain (`εʳ`, `rain_excess`, the vapor excess over `ξˡ`) and
+# activation (`ωᵃ`, `activation_excess`).
+#
+# `UniformVaporDecay`: one decay `1 + Δt Σω` for all, so that a channel slows the others by
+# its whole coefficient as soon as it acts.
+@inline function liquid_relaxation_decays(::UniformVaporDecay, Δt, εᶜˡ, εʳ, ωᵃ,
+                                          cloud_excess, rain_excess, activation_excess, arithmetic = IEEEArithmetic())
+    shared_decay = 1 + Δt * (εᶜˡ + εʳ + ωᵃ)
+    return (; cloud = shared_decay, rain = shared_decay, activation = shared_decay)
+end
+
+# `ExcessWeightedVaporDecay`: a channel slows the others by the share `sᵢ` of the vapor excess
+# that it relaxes, and itself by its whole coefficient. Rain relaxes the whole excess. Cloud
+# relaxes less where it evaporates and holds less water than the deficit, and activation where
+# the seed mass of the droplets still to activate is less than the excess.
+@inline function liquid_relaxation_decays(::ExcessWeightedVaporDecay, Δt, εᶜˡ, εʳ, ωᵃ,
+                                          cloud_excess, rain_excess, activation_excess, arithmetic = IEEEArithmetic())
+    sᶜˡ = excess_share(cloud_excess, rain_excess, arithmetic)
+    sᵃ = excess_share(activation_excess, rain_excess, arithmetic)
+    return (; cloud = 1 + Δt * (εᶜˡ + εʳ + ωᵃ * sᵃ),
+            rain = 1 + Δt * (εʳ + εᶜˡ * sᶜˡ + ωᵃ * sᵃ),
+            activation = 1 + Δt * (ωᵃ + εᶜˡ * sᶜˡ + εʳ))
+end
+
+# The share `clamp(xᵢ / x, 0, 1)` of the excess `x` that a channel with excess `xᵢ` relaxes:
+# zero where they have opposite signs, and where there is no excess.
+@inline function excess_share(xᵢ, x, arithmetic = IEEEArithmetic())
+    none = x == 0
+    return ifelse(none, zero(x), clamp(divide(arithmetic, xᵢ, ifelse(none, one(x), x)), 0, 1))
+end
+
+# Whether the cloud channel relaxes at the coefficient of the droplets that the stage leaves
+# (`seeded_cloud_relaxation`) where that is larger than the coefficient of the rate state.
+#
+# `UniformVaporDecay`: where activation seeds droplets. Where the stage leaves another cloud
+# than the rate state holds, the coefficient then changes by a finite amount as activation starts.
+@inline stage_cloud_relaxes(::UniformVaporDecay, activation, vapor_excess, c̃) = activation.mass > 0
+
+# `ExcessWeightedVaporDecay`: wherever cloud grows on a vapor excess, on what the stage leaves of
+# it or on seeds, which includes every cell that activates. The coefficient is then continuous
+# where activation starts, and the rate where the excess vanishes.
+@inline stage_cloud_relaxes(::ExcessWeightedVaporDecay, activation, vapor_excess, c̃) =
+    (vapor_excess > 0) & ((c̃ > 0) | (activation.mass > 0))
+
 # The vapor relaxation coefficient of the cloud droplets that the stage leaves where activation
 # seeds them: its cloud `c̃` and number `ñ` with the seed mass and number of `activation` over
 # `Δt` (the share `activation_share` of it that the shared decay leaves), and the prescribed
-# number where the number is not prognostic. Where activation seeds nothing, the coefficient of
-# the rate state, `cloud_relaxation`.
-@inline function seeded_cloud_relaxation(p3, cloud_relaxation, activation, activation_share, c̃, ñ, Δt, ρ, Dᵛ)
-    seeded = activation.mass > 0
+# number where the number is not prognostic. Where `seeded` is false (`stage_cloud_relaxes`), the
+# coefficient of the rate state, `cloud_relaxation`.
+@inline function seeded_cloud_relaxation(p3, cloud_relaxation, seeded, activation, activation_share, c̃, ñ, Δt, ρ, Dᵛ)
     qᶜˡ = max(0, c̃) + Δt * activation_share * activation.mass
     nᶜˡ = seeded_cloud_number(p3.aerosol, p3, max(0, ñ) + Δt * activation_share * activation.number, ρ)
     dsd = diagnose_cloud_size_distribution(p3, qᶜˡ, nᶜˡ, ρ)

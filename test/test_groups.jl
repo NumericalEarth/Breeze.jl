@@ -85,6 +85,7 @@ const TEST_GROUPS = Dict(
         "p3_number_relaxation_conditioning",
         "p3_prescribed_aerosol_number",
         "p3_reference_trace_regressions",
+        "p3_switch_conditioning",
         "parcel_dynamics",
         "polynomial_bulk_coefficients",
         "post_loop_scalar_tendencies",
