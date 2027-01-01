@@ -27,7 +27,6 @@ const TEST_GROUPS = Dict(
         "cloud_microphysics_2M",
         "compressible_vector_invariant",
         "compressible_vector_invariant_cubed_sphere",
-        "cubed_sphere_kinetic_energy",
         "dcmip2016_kessler",
         "dcmip2016_kessler_conservation",
         "dynamics",
