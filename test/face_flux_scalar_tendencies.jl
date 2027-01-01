@@ -119,18 +119,18 @@ end
     time_step!(model, 20)
     grid, c, scheme = model.grid, model.tracers.ρa, model.advection.ρa
     arch = Oceananigans.Architectures.architecture(grid)
-    set!(c, (x, y, z) -> (1 + sinpi(x / 700) * cospi(y / 900) * sinpi(z / 800)) / 2)
-    Oceananigans.BoundaryConditions.fill_halo_regions!(c)
+    noise = [FT(abs(sin(13i + 78j + 38k))) for i in axes(parent(c), 1), j in axes(parent(c), 2), k in axes(parent(c), 3)]
+    copyto!(parent(c), noise) # between the bounds and at the grid scale: the limiter acts nearly everywhere
     build = post_loop_scalar_tendency_kernel(model.timestepper, model)
     θ = scheme.bounds.reconstruction_limiter
-    thin = WENO(FT; order=3)
+    thin = WENO(FT; order=3) # an interior one cell wider on every side
 
     function limiter(advection)
         fill!(parent(θ), 0)
         launch_advection_kernel!(arch, grid, horizontally_extended_interior_kernel_parameters(grid), (Center(), Center(), Center()),
                                  advection, _compute_limiter_where_needed!, θ, scheme, c, (false, false, false), (1, 1, 1);
                                  workgroup=nothing)
-        return Array(parent(θ))
+        return Array(parent(θ)) # with the halo layer that the fluxes read
     end
 
     function fluxes(advection)
@@ -138,16 +138,17 @@ end
         launch_advection_kernel!(arch, grid, face_parameters(grid), (Face(), Face(), Face()), advection,
                                  _compute_scalar_mass_fluxes!, build.fluxes, scheme, build.air_mass_fluxes,
                                  total_density(model.dynamics), transport_velocities(model).w, c)
-        return map(F -> Array(parent(F)), build.fluxes)
+        return map(F -> Array(interior(F)), build.fluxes) # the faces that a tendency reads
     end
 
+    # Kernels compiled apart may round differently; a shell one cell too thin leaves wall stencils to the interior
+    distance(a, b) = maximum(abs, a .- b) / (eps(FT) * maximum(abs, b))
     @test !isnothing(interior_ranges(grid, :xyz, (Center(), Center(), Center()), scheme))
     θˢ = limiter(nothing) # a single launch
     @test minimum(θˢ) < 1/2
-    @test limiter(scheme) == θˢ
-    @test limiter(thin) != θˢ
+    @test distance(limiter(scheme), θˢ) < 4
+    @test distance(limiter(Centered(FT; order=2)), θˢ) > 1000 # the limiter reconstructs within the cell: two cells wider
     Fˢ = fluxes(nothing)
-    @test all(F -> maximum(abs, F) > 0, Fˢ)
-    @test fluxes(scheme) == Fˢ
-    @test fluxes(thin) != Fˢ
+    @test all(map((F, S) -> distance(F, S) < 4, fluxes(scheme), Fˢ))
+    @test any(map((F, S) -> distance(F, S) > 1000, fluxes(thin), Fˢ))
 end
