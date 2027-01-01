@@ -363,7 +363,7 @@ using Oceananigans.Fields: interior
         # freezes homogeneously in the same evaluation, carrying the prescribed droplet
         # number, which is far above `maximum_ice_number_density`. Ice must receive no
         # more than the cap: one limiter interval of the net ice-number tendency cannot
-        # exceed it, and nothing is left for `ni_limit` to relax away afterwards.
+        # exceed it, and nothing is left for `ice_number_limit` to relax away afterwards.
         PPP = Breeze.Microphysics.PredictedParticleProperties
         thermodynamics = Breeze.Thermodynamics
         p3 = PredictedParticlePropertiesMicrophysics(FT)
@@ -677,12 +677,12 @@ using Oceananigans.Fields: interior
             FT(0.0),    # sublimation_number (nisub)
             FT(0.0),    # coating_evaporation_number
             FT(500.0),  # aggregation (positive magnitude)
-            FT(0.0),    # ni_limit (global Nⁱ cap)
+            FT(0.0),    # ice_number_limit (global Nⁱ cap)
             FT(1e-7),   # cloud_riming
             FT(1e4),    # cloud_riming_number (positive magnitude)
             FT(5e-8),   # rain_riming
             FT(500.0),  # rain_riming_number (positive magnitude)
-            FT(300.0),  # rime_density_new
+            FT(300.0),  # new_rime_density
             FT(2e-8),   # shedding
             FT(100.0),  # shedding_number
             FT(1e-8),   # refreezing

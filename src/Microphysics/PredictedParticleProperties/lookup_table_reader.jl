@@ -63,6 +63,7 @@ function read_lookup_tables(directory::AbstractString;
                             warm_rain_scheme = KhairoutdinovKogan2000(),
                             condensation = GridMeanCondensation(),
                             cloud_relaxation = DiffusionalGrowthRelaxation(),
+                            conditioning = P3Conditioning(; aerosol),
                             arithmetic = IEEEArithmetic())
 
     table1_file = joinpath(directory, "p3_lookupTable_1.dat-v6.9-2momI")
@@ -111,6 +112,7 @@ function read_lookup_tables(directory::AbstractString;
         warm_rain_scheme,
         condensation,
         cloud_relaxation,
+        conditioning,
         arithmetic
     )
 end

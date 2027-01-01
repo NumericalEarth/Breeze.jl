@@ -84,28 +84,28 @@ end
 
 @inline function final_prognostic_vapor_excess_tendency(
     ::ProcessRate{FT, DiagnosticVaporExcess}, 𝒰, qᵛ, qˡ, qⁱ, constants,
-    initial_vapor_excess, dt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
-    external_forcing
+    initial_vapor_excess, Δt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
+    external_forcing, arithmetic = IEEEArithmetic()
 ) where FT
     return zero(qᵛ)
 end
 
-# The phase-change part re-diagnoses δqᵛ⁺ˡ after applying the process rates over `dt`.
-# That state is the host's, which does not see the dynamical forcing over `dt`, so the
+# The phase-change part re-diagnoses δqᵛ⁺ˡ after applying the process rates over `Δt`.
+# That state is the host's, which does not see the dynamical forcing over `Δt`, so the
 # external forcing is added explicitly as in Grabowski and Morrison (2008). Without it
 # the prognostic δqᵛ⁺ˡ sees only the phase-change sink, and the host's diagnosed
 # vapor excess grows until the G&M alignment ε / τ balances the forcing, at ~ forcing × τ.
 @inline function final_prognostic_vapor_excess_tendency(
     ::ProcessRate{FT, PrognosticVaporExcess}, 𝒰, qᵛ, qˡ, qⁱ, constants,
-    initial_vapor_excess, dt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
-    external_forcing
+    initial_vapor_excess, Δt, vapor_to_liquid, vapor_to_ice, liquid_to_ice,
+    external_forcing, arithmetic = IEEEArithmetic()
 ) where FT
-    qᵛ_final = qᵛ - (vapor_to_liquid + vapor_to_ice) * dt
-    qˡ_final = qˡ + (vapor_to_liquid - liquid_to_ice) * dt
-    qⁱ_final = qⁱ + (vapor_to_ice + liquid_to_ice) * dt
+    qᵛ_final = qᵛ - (vapor_to_liquid + vapor_to_ice) * Δt
+    qˡ_final = qˡ + (vapor_to_liquid - liquid_to_ice) * Δt
+    qⁱ_final = qⁱ + (vapor_to_ice + liquid_to_ice) * Δt
     final_vapor_excess = vapor_excess_after_moisture_update(
         𝒰, qᵛ_final, qˡ_final, qⁱ_final, constants)
-    return (final_vapor_excess - initial_vapor_excess) / dt + external_forcing
+    return @withmath arithmetic (final_vapor_excess - initial_vapor_excess) / Δt + external_forcing
 end
 
 # Phase 1 process rates: condensation, rain, deposition, and melting.
@@ -138,12 +138,12 @@ end
 # implementation detail.
 struct P3Phase2Rates{FT}
     aggregation :: FT
-    ni_limit :: FT
+    ice_number_limit :: FT
     cloud_riming :: FT
     cloud_riming_number :: FT
     rain_riming :: FT
     rain_riming_number :: FT
-    rime_density_new :: FT
+    new_rime_density :: FT
     wet_growth_cloud :: FT
     wet_growth_rain :: FT
     wet_growth_shedding :: FT
@@ -212,14 +212,14 @@ struct P3ProcessRates{FT}
     aggregation :: FT              # Ice number loss magnitude from self-collection [1/kg/s]
 
     # Global ice number limiter (positive magnitude)
-    ni_limit :: FT                 # Ice number excess removal rate [1/kg/s]
+    ice_number_limit :: FT         # Ice number excess removal rate [1/kg/s]
 
     # Phase 2: Riming (all positive magnitudes)
     cloud_riming :: FT             # Cloud → ice via riming [kg/kg/s]
     cloud_riming_number :: FT      # Cloud number loss magnitude [1/kg/s]
     rain_riming :: FT              # Rain → ice via riming [kg/kg/s]
     rain_riming_number :: FT       # Rain number loss magnitude [1/kg/s]
-    rime_density_new :: FT         # Density of new rime [kg/m³]
+    new_rime_density :: FT         # Density of new rime [kg/m³]
 
     # Phase 2: Shedding and refreezing
     shedding :: FT                 # Liquid on ice → rain [kg/kg/s]
@@ -285,7 +285,7 @@ struct P3ProcessRates{FT}
     # G&M (2008) bounded supersaturation adjustment, also folded into
     # `condensation` so vapor and cloud tendencies include it automatically.
     # Carried separately so callers/tests can inspect the G&M contribution.
-    # Sized as `ε / sink_limiting_timescale`, so dt = sink_limiting_timescale
+    # Sized as `ε / sink_limiting_timescale`, so Δt = sink_limiting_timescale
     # integrates the one-shot adjustment exactly (see
     # `prognostic_vapor_excess_adjustment`).
     prognostic_vapor_excess_adjustment :: FT
@@ -381,7 +381,7 @@ end
                               complete_melting, complete_melting + partial_melting)
     partial_melting = ifelse(tracks_liquid_on_ice(p3.process_rates),
                              partial_melting, zero(FT))
-    melting_number = ice_melting_number_rate(ℳ.qⁱ, nⁱ, complete_melting)
+    melting_number = ice_melting_number_rate(ℳ.qⁱ, nⁱ, complete_melting, p3.arithmetic)
 
     return P3Phase1Rates{FT}(condensation, ccn_activation_mass, ccn_activation_number,
                              autoconversion, accretion, cloud_self_collection,
@@ -423,7 +423,7 @@ end
     # ℳ.nⁱ rather than on the locally pre-capped `state.nⁱ`, which is already
     # bounded and would make this limiter dead.
     maximum_ice_number = parameters.maximum_ice_number_density
-    ice_number_limit = max(0, ℳ.nⁱ - maximum_ice_number / ρ) * parameters.inverse_sink_limiting_timescale
+    ice_number_limit = @withmath p3.arithmetic max(0, ℳ.nⁱ - maximum_ice_number / ρ) * parameters.inverse_sink_limiting_timescale
 
     # =========================================================================
     # Riming
@@ -486,7 +486,7 @@ end
 
     liquid_fraction_wet_growth = tracks_liquid_on_ice(parameters) & is_wet_growth
     dry_wet_growth = !tracks_liquid_on_ice(parameters) & is_wet_growth
-    retained_fraction = clamp(safe_divide(wet_growth_capacity, total_collection, zero(FT)), 0, 1)
+    retained_fraction = clamp(safe_divide(wet_growth_capacity, total_collection, zero(FT), p3.arithmetic), 0, 1)
     retained_cloud = cloud_riming * retained_fraction
     retained_rain = rain_riming * retained_fraction
     excess_cloud = cloud_riming - retained_cloud
@@ -513,8 +513,9 @@ end
     qⁱ_safe = max(0, qⁱ)
     bᶠ_safe = max(bᶠ, FT(parameters.floors.mass_scale))
     wet_growth_densification_active = dry_wet_growth & (qⁱ_safe > p3.minimum_mass_fraction)
-    wet_growth_densification_mass = max(0, qⁱ_safe - qᶠ) / densification_timescale
-    wet_growth_densification_volume = (qⁱ_safe * inverse_maximum_rime_density - bᶠ_safe) / densification_timescale
+    wet_growth_densification_mass = @withmath p3.arithmetic max(0, qⁱ_safe - qᶠ) / densification_timescale
+    wet_growth_densification_volume = @withmath p3.arithmetic (qⁱ_safe * inverse_maximum_rime_density - bᶠ_safe) /
+                                                              densification_timescale
     wet_growth_densification_mass = ifelse(wet_growth_densification_active, wet_growth_densification_mass, zero(FT))
     wet_growth_densification_volume  = ifelse(wet_growth_densification_active, wet_growth_densification_volume,
                                               zero(FT))
@@ -536,7 +537,7 @@ end
     clipping_timescale = parameters.refreezing_timescale
     qʷⁱ₊ = max(0, qʷⁱ)
     clip_freeze = tracks_liquid_on_ice(parameters) & (T < T₀) & (Fˡ < small_liquid_fraction) & (Fˡ > 0)
-    refreezing = ifelse(clip_freeze, refreezing + qʷⁱ₊ / clipping_timescale, refreezing)
+    refreezing = @withmath p3.arithmetic ifelse(clip_freeze, refreezing + qʷⁱ₊ / clipping_timescale, refreezing)
 
     # Whole-particle liquid-fraction and tiny-warm-ice clips. These predicates can
     # overlap, so form their union and transfer each reservoir exactly once.
@@ -550,11 +551,11 @@ end
     liquid_fraction_clipping = tracks_liquid_on_ice(parameters) &
                                (warm_liquid_clip | high_liquid_fraction_clip)
     whole_particle_clipping = liquid_fraction_clipping | tiny_warm_ice
-    complete_melting = ifelse(whole_particle_clipping, qⁱ_dry / clipping_timescale,
-                              phase1.complete_melting)
-    melting_number = ifelse(whole_particle_clipping,
-                            max(0, ℳ.nⁱ) / clipping_timescale, phase1.melting_number)
-    shedding = ifelse(whole_particle_clipping, qʷⁱ₊ / clipping_timescale, shedding)
+    complete_melting = @withmath p3.arithmetic ifelse(whole_particle_clipping, qⁱ_dry / clipping_timescale,
+                                                      phase1.complete_melting)
+    melting_number = @withmath p3.arithmetic ifelse(whole_particle_clipping,
+                                                    max(0, ℳ.nⁱ) / clipping_timescale, phase1.melting_number)
+    shedding = @withmath p3.arithmetic ifelse(whole_particle_clipping, qʷⁱ₊ / clipping_timescale, shedding)
     shedding_number = ifelse(whole_particle_clipping, zero(FT), shedding_number)
     refreezing = ifelse(whole_particle_clipping, zero(FT), refreezing)
 
@@ -605,10 +606,10 @@ end
 
 # Below the existing rain threshold nʳ is exactly zero. A trace of rain
 # mass can still make the reciprocal overflow in the inactive pullback.
-@inline function rain_evaporation_number_rate(nʳ, evaporation, qʳ, rain_active)
+@inline function rain_evaporation_number_rate(nʳ, evaporation, qʳ, rain_active, arithmetic = IEEEArithmetic())
     denominator = ifelse(rain_active, qʳ, one(qʳ))
     numerator = ifelse(rain_active, nʳ * evaporation, zero(nʳ))
-    return numerator / denominator
+    return @withmath arithmetic numerator / denominator
 end
 
 """
@@ -659,8 +660,11 @@ struct P3SaturationState{FT}
     ice_or_liquid_saturation_specific_humidity :: FT
 end
 
-@inline function p3_saturation_state(p3, 𝒰, constants)
-    T = temperature(𝒰, constants)
+@inline p3_saturation_state(p3, 𝒰, constants) = p3_saturation_state(p3, 𝒰, constants, temperature(𝒰, constants))
+
+# With the temperature already diagnosed for this state (`model.temperature`, which `update_state!`
+# computes from the same prognostic fields), so the potential temperature is not inverted again.
+@inline function p3_saturation_state(p3, 𝒰, constants, T)
     ρᵗʰ = density(𝒰, constants, T)
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρᵗʰ, constants, PlanarLiquidSurface())
     T₀ = p3.process_rates.freezing_temperature
@@ -719,7 +723,7 @@ end
 
     # The globally capped raw number is the baseline the ice-number correction
     # below relaxes towards; the bounded moments come from `p3_ice_moment_bounds`.
-    nⁱ_global = min(max(0, nⁱ_raw), parameters.maximum_ice_number_density / ρ)
+    nⁱ_global = @withmath p3.arithmetic min(max(0, nⁱ_raw), parameters.maximum_ice_number_density / ρ)
 
     rain_active = qʳ > p3.minimum_mass_fraction
     qʳ₊ = max(0, qʳ)
@@ -727,7 +731,7 @@ end
     # rain_slope_parameter and consistent_rime_state are pure functions of (ℳ, parameters);
     # when properties is supplied (hot path from p3_tendency_compute / p3_state_tendencies)
     # we reuse the values already computed in p3_process_properties.
-    λʳ = isnothing(properties) ? rain_slope_parameter(qʳ₊, nʳ_floored, parameters) : properties.λʳ
+    λʳ = isnothing(properties) ? rain_slope_parameter(qʳ₊, nʳ_floored, parameters, p3.arithmetic) : properties.λʳ
     nʳ = ifelse(rain_active, rain_number_from_slope(qʳ₊, λʳ, parameters), zero(FT))
 
     qᶠ, bᶠ, Fᶠ, ρᶠ = if isnothing(properties)
@@ -741,7 +745,7 @@ end
     # derives from the same two helpers, so the fallback goes through them too rather
     # than restating the bounded-moment recipe.
     Fˡ, qⁱ_total, nⁱ, nⁱ_diagnostic, mean_ice_density = if isnothing(properties)
-        Fˡ_diagnosed = liquid_fraction_on_ice(qⁱ, qʷⁱ, parameters.floors)
+        Fˡ_diagnosed = liquid_fraction_on_ice(qⁱ, qʷⁱ, parameters.floors, p3.arithmetic)
         bounds = p3_ice_moment_bounds(p3, ρ, total_ice_mass(qⁱ, qʷⁱ), nⁱ_raw,
                                       Fᶠ, Fˡ_diagnosed, ρᶠ)
         Fˡ_diagnosed, bounds.qⁱ_total, bounds.nⁱ, bounds.nⁱ_diagnostic, bounds.ρ_mean
@@ -768,7 +772,7 @@ end
     ρᵗʰ = vapor_excess_adjustment.ρᵗʰ
     qᵛ⁺ˡ = vapor_excess_adjustment.qᵛ⁺ˡ
     qᵛ⁺ⁱ = adjusted_ice_saturation(parameters, saturation, T, ρᵗʰ, constants, qᵛ⁺ˡ)
-    transport = air_transport_properties(T, P, constants)
+    transport = air_transport_properties(T, P, constants, p3.arithmetic)
 
     cloud = adjusted_cloud_size_distribution(parameters, p3, qᶜˡ, ℳ.nᶜˡ, ρ, properties)
     Nᶜˡ = cloud.Nᶜˡ
@@ -785,9 +789,9 @@ end
     # quantity, so no cᵖᵐ is carried here. (The subgrid distribution forms its own psychrometric corrections with the
     # mixture heat capacity of `q`, see `p3_liquid_psychrometric_correction`.)
     # The rain slope's log and inverse and the Schmidt factor are shared by several rates.
-    cell = P3CellDerivedState{FT}(P3RainSlope(λʳ),
+    cell = P3CellDerivedState{FT}(P3RainSlope(λʳ, p3.arithmetic),
                                   schmidt_viscosity_factor(transport.ν, transport.Dᵛ,
-                                                           parameters.floors))
+                                                           parameters.floors, p3.arithmetic))
     state = P3DerivedState{FT, typeof(q), typeof(lookups), typeof(cell)}(nⁱ, nʳ, qᶠ, bᶠ, Fᶠ, ρᶠ,
                                                            Fˡ, Nᶜˡ, cloud.nᶜˡ,
                                                            cloud.μᶜˡ, cloud.λᶜˡ,
@@ -798,7 +802,7 @@ end
     # === PHASE 1 & 2 RATES ===
     # Subgrid supersaturation correlation of cloud condensation; `nothing` for `GridMeanCondensation`
     Γ = cloud_condensation_correlation(p3.condensation, subgrid_statistics, qᵛ, qᵛ⁺ˡ,
-                                       ℳ_adjusted.qᶜˡ, q, T, P, ρ, constants)
+                                       ℳ_adjusted.qᶜˡ, q, T, P, ρ, constants, p3.arithmetic)
 
     # The placement of cloud liquid that every process reads, at the cloud's phase relaxation rate;
     # `nothing` unless `processes = AllProcesses()`. It sets the condensation correlation Γ too.
@@ -837,12 +841,12 @@ end
 
     # Phase 2
     aggregation = phase2.aggregation
-    ice_number_limit = phase2.ni_limit
+    ice_number_limit = phase2.ice_number_limit
     cloud_riming = phase2.cloud_riming
     cloud_riming_number = phase2.cloud_riming_number
     rain_riming = phase2.rain_riming
     rain_riming_number = phase2.rain_riming_number
-    new_rime_density = phase2.rime_density_new
+    new_rime_density = phase2.new_rime_density
     wet_growth_cloud = phase2.wet_growth_cloud
     wet_growth_rain = phase2.wet_growth_rain
     wet_growth_shedding = phase2.wet_growth_shedding
@@ -854,7 +858,7 @@ end
     wet_growth_densification_volume = phase2.wet_growth_densification_volume
     shedding = phase2.shedding
     shedding_number = phase2.shedding_number
-    inactive_coating_cleanup = ifelse(
+    inactive_coating_cleanup = @withmath p3.arithmetic ifelse(
         tracks_liquid_on_ice(parameters), zero(FT),
         qʷⁱ_budget / parameters.sink_limiting_timescale)
     shedding = shedding + inactive_coating_cleanup
@@ -868,7 +872,7 @@ end
     # and the explicit rate is kept.
     τⁿᵘᶜ = convert(FT, parameters.ice_nucleation_timescale)
     nucleation_interval = liquid_interval(liquid_stage, zero(FT))
-    nucleation_weight = τⁿᵘᶜ / (τⁿᵘᶜ + phase2.nucleation_fraction * nucleation_interval)
+    nucleation_weight = @withmath p3.arithmetic τⁿᵘᶜ / (τⁿᵘᶜ + phase2.nucleation_fraction * nucleation_interval)
     nucleation_mass = nucleation_weight * phase2.nucleation_mass
     nucleation_number = nucleation_weight * phase2.nucleation_number
     cloud_freezing_mass = phase2.cloud_freezing_mass
@@ -907,10 +911,10 @@ end
     # Track clip-only contributions separately so rime mass and volume can be
     # drained exactly instead of assuming the beginning-of-stage rime fraction.
     clipping_dry_mass = ifelse(whole_particle_clipping, complete_melting, zero(FT))
-    clipping_rime_mass = ifelse(whole_particle_clipping, qᶠ / parameters.refreezing_timescale,
-                                zero(FT))
-    clipping_rime_volume = ifelse(whole_particle_clipping, bᶠ / parameters.refreezing_timescale,
-                                  zero(FT))
+    clipping_rime_mass = @withmath p3.arithmetic ifelse(whole_particle_clipping, qᶠ / parameters.refreezing_timescale,
+                                                        zero(FT))
+    clipping_rime_volume = @withmath p3.arithmetic ifelse(whole_particle_clipping, bᶠ / parameters.refreezing_timescale,
+                                                          zero(FT))
 
     # === SINK LIMITING ===
     sink_timescale = parameters.sink_limiting_timescale
@@ -921,7 +925,7 @@ end
 
     liquid_Δt = liquid_interval(liquid_stage, sink_timescale)
     # Convert implicit rates to equivalent rates for the explicit reservoir budgets.
-    liquid_weight = liquid_Δt / sink_timescale
+    liquid_weight = @withmath p3.arithmetic liquid_Δt / sink_timescale
 
     # --- Vapor sinks ---
     # The saturation-adjustment caps are applied before the per-species conservation
@@ -932,12 +936,12 @@ end
                                             rain_condensation, rain_evaporation, coating_condensation,
                                             coating_evaporation,
                                             qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
-                                            temperature_tendency, pressure_tendency, Γ)
+                                            temperature_tendency, pressure_tendency, Γ, p3.arithmetic)
     # On the grid, the liquid vapor exchange and activation are instead advanced implicitly over
     # the coming stage (see `implicit_liquid_relaxation.jl`); the explicit caps above stay the
     # gridless path and the fallback before the first time step.
     # The stage is read here, where it is first needed, rather than carried through the rates.
-    relaxation_stage = liquid_relaxation_stage(liquid_stage, p3.aerosol, ρ)
+    relaxation_stage = liquid_relaxation_stage(liquid_stage, p3.aerosol, ρ, p3.arithmetic)
     liquid_rates = implicit_liquid_vapor_rates(relaxation_stage, liquid_rates, p3, ρ, ℳ_adjusted, state, constants,
                                                vapor_excess_adjustment.cloud_water_adjustment,
                                                phase1.cloud_relaxation, phase1.rain_relaxation, Γ,
@@ -954,17 +958,17 @@ end
                                         stage_ice_relaxation(relaxation_stage,
                                                              ifelse(whole_particle_clipping, zero(FT),
                                                                     phase1.ice_relaxation)),
-                                        p3.process_rates, distribution)
-    condensation = vapor_rates.cond
+                                        p3.process_rates, distribution, p3.arithmetic)
+    condensation = vapor_rates.condensation
     ccn_activation_mass = vapor_rates.ccn_activation_mass
     ccn_activation_number = vapor_rates.ccn_activation_number
-    rain_condensation = vapor_rates.rain_cond
-    rain_evaporation = vapor_rates.rain_evap
-    deposition = vapor_rates.dep
-    coating_condensation = vapor_rates.coat_cond
-    coating_evaporation = vapor_rates.coat_evap
-    nucleation_mass = vapor_rates.nuc_q
-    nucleation_number = vapor_rates.nuc_n
+    rain_condensation = vapor_rates.rain_condensation
+    rain_evaporation = vapor_rates.rain_evaporation
+    deposition = vapor_rates.deposition
+    coating_condensation = vapor_rates.coating_condensation
+    coating_evaporation = vapor_rates.coating_evaporation
+    nucleation_mass = vapor_rates.nucleation_mass
+    nucleation_number = vapor_rates.nucleation_number
 
     # --- Cloud liquid sinks ---
     # The per-species conservation budget splits the signed condensation rate into a
@@ -987,7 +991,7 @@ end
     cloud_available = max(0, qᶜˡ) + cloud_source_total * sink_timescale
     cloud_sink_total = autoconversion + accretion + cloud_riming + cloud_freezing_mass +
                        cloud_warm_collection + wet_growth_cloud + wet_growth_shedding + cloud_evaporation
-    cloud_limiting_factor = sink_limiting_factor(cloud_sink_total, cloud_available, sink_timescale)
+    cloud_limiting_factor = sink_limiting_factor(cloud_sink_total, cloud_available, sink_timescale, p3.arithmetic)
     autoconversion      = autoconversion * cloud_limiting_factor
     accretion          = accretion * cloud_limiting_factor
     cloud_riming     = cloud_riming * cloud_limiting_factor
@@ -1009,7 +1013,7 @@ end
     sublimation_rate = max(0, -deposition)
     sublimation_number = sublimation_rate * safe_divide(max(0, nⁱ),
                                                         max(qⁱ, FT(parameters.floors.mass_scale)),
-                                                        zero(FT))
+                                                        zero(FT), p3.arithmetic)
 
     # Wet-ice coating condensation/evaporation comes from the coupled
     # saturation adjustment (P3CoupledVaporRates). The dry/wet exclusivity is
@@ -1033,7 +1037,7 @@ end
         dry_ice_sink_total = partial_melting + complete_melting + max(0, -deposition)
         dry_ice_limiting_factor = ifelse(iteration > 0,
                                          sink_limiting_factor(dry_ice_sink_total, dry_ice_available,
-                                         sink_timescale),
+                                         sink_timescale, p3.arithmetic),
                            one(FT))
         partial_melting = partial_melting * dry_ice_limiting_factor
         complete_melting = complete_melting * dry_ice_limiting_factor
@@ -1049,7 +1053,7 @@ end
         rain_available = max(0, qʳ) + rain_source_total * sink_timescale
         rain_sink_total = rain_riming + rain_freezing_mass + rain_warm_collection + wet_growth_rain +
                           ifelse(implicit_evaporation, zero(FT), rain_evaporation)
-        rain_limiting_factor = sink_limiting_factor(rain_sink_total, rain_available, sink_timescale)
+        rain_limiting_factor = sink_limiting_factor(rain_sink_total, rain_available, sink_timescale, p3.arithmetic)
         rain_riming = rain_riming * rain_limiting_factor
         rain_riming_number = rain_riming_number * rain_limiting_factor
         rain_freezing_mass = rain_freezing_mass * rain_limiting_factor
@@ -1069,7 +1073,7 @@ end
                               total_ice_source_total * sink_timescale
         total_ice_sink_total = complete_melting + max(0, -deposition) + shedding + coating_evaporation
         total_ice_limiting_factor = sink_limiting_factor(total_ice_sink_total,
-                                                         total_ice_available, sink_timescale)
+                                                         total_ice_available, sink_timescale, p3.arithmetic)
         complete_melting = complete_melting * total_ice_limiting_factor
         melting_number = melting_number * total_ice_limiting_factor
         clipping_dry_mass = clipping_dry_mass * total_ice_limiting_factor
@@ -1085,7 +1089,7 @@ end
                            wet_growth_cloud + wet_growth_rain + coating_condensation
         qʷⁱ_available = max(0, qʷⁱ_budget) + qʷⁱ_source_total * sink_timescale
         qʷⁱ_sink_total = shedding + refreezing + coating_evaporation
-        coating_limiting_factor = sink_limiting_factor(qʷⁱ_sink_total, qʷⁱ_available, sink_timescale)
+        coating_limiting_factor = sink_limiting_factor(qʷⁱ_sink_total, qʷⁱ_available, sink_timescale, p3.arithmetic)
         shedding = shedding * coating_limiting_factor
         shedding_number = shedding_number * coating_limiting_factor
         refreezing = refreezing * coating_limiting_factor
@@ -1158,10 +1162,10 @@ end
     q̇ᵗⁱ_net = q̇ʳ_rime + q̇ʳ_immf + q̇ʳ_col + q̇ʳ_wet - q̇_mltᶠ - q̇_sub - q̇_shed - q̇ʷⁱ_evap
     q̇ʷⁱ_net = q̇_mltᵖ + q̇ʳ_col + q̇ʳ_wet - q̇_shed - q̇_refr - q̇ʷⁱ_evap
 
-    φ = min(sink_limiting_factor(max(0, -q̇ⁱ_net), q̃ⁱ, τ),
-            sink_limiting_factor(max(0, -q̇ʳ_net), q̃ʳ, τ),
-            sink_limiting_factor(max(0, -q̇ᵗⁱ_net), q̃ᵗⁱ, τ),
-            sink_limiting_factor(max(0, -q̇ʷⁱ_net), q̃ʷⁱ, τ))
+    φ = min(sink_limiting_factor(max(0, -q̇ⁱ_net), q̃ⁱ, τ, p3.arithmetic),
+            sink_limiting_factor(max(0, -q̇ʳ_net), q̃ʳ, τ, p3.arithmetic),
+            sink_limiting_factor(max(0, -q̇ᵗⁱ_net), q̃ᵗⁱ, τ, p3.arithmetic),
+            sink_limiting_factor(max(0, -q̇ʷⁱ_net), q̃ʷⁱ, τ, p3.arithmetic))
 
     rain_riming = φ * q̇ʳ_rime
     rain_freezing_mass = φ * q̇ʳ_immf
@@ -1189,11 +1193,11 @@ end
     wet_growth_shedding_number = (wet_growth_shedding + wet_growth_excess_rain) * parameters.inverse_shed_drop_mass
 
     qⁱ_total_coat = max(total_ice_mass(qⁱ, qʷⁱ), FT(parameters.floors.mass_scale))
-    coating_evaporation_number = coating_evaporation * safe_divide(max(0, nⁱ), qⁱ_total_coat, zero(FT))
+    coating_evaporation_number = coating_evaporation * safe_divide(max(0, nⁱ), qⁱ_total_coat, zero(FT), p3.arithmetic)
 
     # Recompute splintering from sink-limited riming rates
     # D = (6 m̄ / (π ρ̄))^(1/3) with m̄ = qⁱ_total / nⁱ_diagnostic, as one quotient.
-    mean_diameter = cbrt(FT(6 / π) * qⁱ_total / (nⁱ_diagnostic * mean_ice_density))
+    mean_diameter = @withmath p3.arithmetic cbrt(FT(6 / π) * qⁱ_total / (nⁱ_diagnostic * mean_ice_density))
     qᶜˡ_splintering_rate, qʳ_splintering_rate, splintering_number = rime_splintering_rates(
         p3, cloud_riming, rain_riming, T, mean_diameter, Fˡ, surface_temperature, qᶠ)
     qᶜˡ_splintering_rate = min(qᶜˡ_splintering_rate, max(0, cloud_riming))
@@ -1218,7 +1222,7 @@ end
                         (qʷⁱ_source_total - qʷⁱ_sink_total) * sink_timescale)
     total_ice_remaining = dry_ice_remaining + qʷⁱ_remaining
     liquid_fraction_remaining = safe_divide(qʷⁱ_remaining, total_ice_remaining,
-                                            zero(FT))
+                                            zero(FT), p3.arithmetic)
     post_process_clipping_active = tracks_liquid_on_ice(parameters) &
                                    (total_ice_remaining >= p3.minimum_mass_fraction) &
                                    (liquid_fraction_remaining > 1 - parameters.liquid_fraction_clipping_threshold)
@@ -1237,10 +1241,10 @@ end
 
     rime_density_safe = max(ρᶠ, parameters.minimum_rime_density)
     new_rime_density_safe = max(new_rime_density, parameters.minimum_rime_density)
-    inverse_rime_density_safe = 1 / rime_density_safe
-    rime_volume_gain = cloud_riming / new_rime_density_safe +
-                       (rain_riming + refreezing + cloud_freezing_mass + rain_freezing_mass) *
-                       parameters.inverse_maximum_rime_density + wet_growth_densification_volume
+    inverse_rime_density_safe = @withmath p3.arithmetic 1 / rime_density_safe
+    rime_volume_gain = @withmath p3.arithmetic cloud_riming / new_rime_density_safe +
+                                               (rain_riming + refreezing + cloud_freezing_mass + rain_freezing_mass) *
+                                               parameters.inverse_maximum_rime_density + wet_growth_densification_volume
     rime_volume_loss = Fᶠ * (ordinary_total_melting + sublimation) *
                        inverse_rime_density_safe + clipping_rime_volume
     # bᶠ (ρⁱ - ρᶠ) melt / (ρᶠ qⁱ) with bᶠ = Fᶠ qⁱ / ρᶠ, so qⁱ cancels.
@@ -1251,7 +1255,7 @@ end
     melt_densification = ifelse(densification_active, melt_densification, zero(FT))
     rime_volume_after_ordinary_processes = max(
         0, bᶠ + (rime_volume_gain - rime_volume_loss) * sink_timescale)
-    maximum_melt_densification = rime_volume_after_ordinary_processes / sink_timescale
+    maximum_melt_densification = @withmath p3.arithmetic rime_volume_after_ordinary_processes / sink_timescale
     melt_densification = min(melt_densification, maximum_melt_densification)
     rime_volume_remaining = max(
         0, rime_volume_after_ordinary_processes - melt_densification * sink_timescale)
@@ -1264,9 +1268,9 @@ end
     # rate is uncapped, and rain mass sources (shedding, melting) can keep `rain_limiting_factor`
     # near one while the frozen number exceeds the drops present. Limit the frozen
     # number against the existing drops plus the drops that sources deliver.
-    rain_freezing_number_available = max(0, nʳ) / sink_timescale +
-                                     autoconversion * inverse_rain_seed_drop_mass(p3) +
-                                     shedding_number + wet_growth_shedding_number
+    rain_freezing_number_available = @withmath p3.arithmetic max(0, nʳ) / sink_timescale +
+                                                             autoconversion * inverse_rain_seed_drop_mass(p3) +
+                                                             shedding_number + wet_growth_shedding_number
     rain_freezing_number = min(rain_freezing_number, rain_freezing_number_available)
 
     ice_number_source_total = nucleation_number + cloud_freezing_number + rain_freezing_number + splintering_number
@@ -1276,7 +1280,7 @@ end
     # population that remains. A pre-process whole-particle clip instead drains
     # the raw population directly and suppresses both corrections.
     number_after_correction = ifelse(whole_particle_clipping, nⁱ_raw, nⁱ)
-    particle_sink_capacity = max(
+    particle_sink_capacity = @withmath p3.arithmetic max(
         0, number_after_correction / sink_timescale + ice_number_source_total)
     melting_number = min(melting_number, particle_sink_capacity)
     particle_sink_capacity = max(0, particle_sink_capacity - melting_number)
@@ -1290,16 +1294,16 @@ end
                                (ice_number_source_total - ice_number_sink_total) *
                                sink_timescale)
 
-    post_clip_dry_mass = ifelse(post_process_clipping_active,
-                                dry_ice_remaining / sink_timescale, zero(FT))
-    post_clip_coating = ifelse(post_process_clipping_active,
-                               qʷⁱ_remaining / sink_timescale, zero(FT))
-    post_clip_number = ifelse(post_process_clipping_active,
-                              ice_number_remaining / sink_timescale, zero(FT))
-    post_clip_rime_mass = ifelse(post_process_clipping_active,
-                                 rime_mass_remaining / sink_timescale, zero(FT))
-    post_clip_rime_volume = ifelse(post_process_clipping_active,
-                                   rime_volume_remaining / sink_timescale, zero(FT))
+    post_clip_dry_mass = @withmath p3.arithmetic ifelse(post_process_clipping_active,
+                                                        dry_ice_remaining / sink_timescale, zero(FT))
+    post_clip_coating = @withmath p3.arithmetic ifelse(post_process_clipping_active,
+                                                       qʷⁱ_remaining / sink_timescale, zero(FT))
+    post_clip_number = @withmath p3.arithmetic ifelse(post_process_clipping_active,
+                                                      ice_number_remaining / sink_timescale, zero(FT))
+    post_clip_rime_mass = @withmath p3.arithmetic ifelse(post_process_clipping_active,
+                                                         rime_mass_remaining / sink_timescale, zero(FT))
+    post_clip_rime_volume = @withmath p3.arithmetic ifelse(post_process_clipping_active,
+                                                           rime_volume_remaining / sink_timescale, zero(FT))
 
     complete_melting = complete_melting + post_clip_dry_mass
     shedding = shedding + post_clip_coating
@@ -1331,7 +1335,7 @@ end
 
     rain_number_source_total = autoconversion * inverse_rain_seed_drop_mass(p3) + melting_number +
                                rain_breakup + shedding_number + cloud_warm_rain_number + wet_growth_shedding_number
-    rain_evaporation_number = rain_evaporation_number_rate(nʳ, rain_evaporation, qʳ, rain_active)
+    rain_evaporation_number = rain_evaporation_number_rate(nʳ, rain_evaporation, qʳ, rain_active, p3.arithmetic)
     rain_number_available = max(0, nʳ) + rain_number_source_total * sink_timescale
     rain_number_available_after_freezing =
         max(0, rain_number_available - rain_freezing_number * sink_timescale)
@@ -1340,7 +1344,7 @@ end
     rain_number_sink_total = ifelse(implicit_evaporation, zero(FT), rain_evaporation_number) +
                              rain_self_collection + rain_riming_number + rain_warm_collection_number
     rain_number_limiting_factor = sink_limiting_factor(
-        rain_number_sink_total, rain_number_available_after_freezing, sink_timescale)
+        rain_number_sink_total, rain_number_available_after_freezing, sink_timescale, p3.arithmetic)
     rain_evaporation_number = rain_evaporation_number * ifelse(implicit_evaporation, one(FT),
                                                                rain_number_limiting_factor)
     rain_self_collection = rain_self_collection * rain_number_limiting_factor
@@ -1377,7 +1381,7 @@ end
         cloud_warm_collection_number)
     prognostic_cloud_number = max(0, cloud.nᶜˡ +
                                   cloud_number_tendency * sink_timescale)
-    prescribed_cloud_number = p3.cloud.number_concentration / ρ
+    prescribed_cloud_number = @withmath p3.arithmetic p3.cloud.number_concentration / ρ
     prescribed_cloud = diagnose_cloud_size_distribution(
         p3, cloud_remaining, prescribed_cloud_number, ρ)
     cloud_number_remaining = ifelse(isnothing(p3.aerosol), prescribed_cloud.nᶜˡ,
@@ -1391,19 +1395,19 @@ end
                                 rain_number_tendency * sink_timescale)
 
     cloud_homogeneous_freezing_mass, cloud_homogeneous_freezing_number = homogeneous_freezing_rate(
-        p3, cloud_remaining, cloud_number_remaining, T)
+        p3, cloud_remaining, freezing_cloud_number(p3, cloud_number_remaining, cloud_remaining, cloud.μᶜˡ), T)
     rain_homogeneous_freezing_mass, rain_homogeneous_freezing_number = homogeneous_freezing_rate(
-        p3, rain_remaining, max(0, rain_number_remaining), T)
+        p3, rain_remaining, freezing_rain_number(p3, max(0, rain_number_remaining), rain_remaining), T)
 
     # `homogeneous_freezing_timescale` and `sink_limiting_timescale` are
     # independently configurable. Cap both mass and number consistently so one
     # limiter interval can never remove more than the residual reservoir.
     cloud_homogeneous_limiting_factor = sink_limiting_factor(cloud_homogeneous_freezing_mass, cloud_remaining,
-                                                             sink_timescale)
+                                                             sink_timescale, p3.arithmetic)
     cloud_homogeneous_freezing_mass = cloud_homogeneous_freezing_mass * cloud_homogeneous_limiting_factor
     cloud_homogeneous_freezing_number = cloud_homogeneous_freezing_number * cloud_homogeneous_limiting_factor
     rain_homogeneous_limiting_factor = sink_limiting_factor(rain_homogeneous_freezing_mass, rain_remaining,
-                                                            sink_timescale)
+                                                            sink_timescale, p3.arithmetic)
     rain_homogeneous_freezing_mass = rain_homogeneous_freezing_mass * rain_homogeneous_limiting_factor
     rain_homogeneous_freezing_number = rain_homogeneous_freezing_number * rain_homogeneous_limiting_factor
 
@@ -1414,8 +1418,9 @@ end
     # may have switched off. The frozen mass is unchanged, so the same mass freezes onto
     # fewer, larger particles.
     homogeneous_number = cloud_homogeneous_freezing_number + rain_homogeneous_freezing_number
-    ice_number_capacity = max(0, parameters.maximum_ice_number_density / ρ - ice_number_remaining)
-    homogeneous_number_limiting_factor = sink_limiting_factor(homogeneous_number, ice_number_capacity, sink_timescale)
+    ice_number_capacity = @withmath p3.arithmetic max(0, parameters.maximum_ice_number_density / ρ - ice_number_remaining)
+    homogeneous_number_limiting_factor = sink_limiting_factor(homogeneous_number, ice_number_capacity,
+                                                              sink_timescale, p3.arithmetic)
     homogeneous_number_excess = (1 - homogeneous_number_limiting_factor) * homogeneous_number
 
     # DSD number correction feedback
@@ -1436,10 +1441,10 @@ end
                                                      PlanarLiquidSurface(),
                                                      state.T, state.P,
                                                      temperature_tendency, pressure_tendency,
-                                                     constants)
+                                                     constants, p3.arithmetic)
     vapor_excess_tendency = final_prognostic_vapor_excess_tendency(
         parameters, 𝒰, qᵛ, q.liquid, q.ice, constants, ℳ.δqᵛ⁺ˡ, liquid_Δt,
-        vapor_to_liquid, vapor_to_ice, liquid_to_ice, external_forcing)
+        vapor_to_liquid, vapor_to_ice, liquid_to_ice, external_forcing, p3.arithmetic)
     # `saturation_alignment_rate` is intentionally NOT rescaled by the cloud sink limiter: the
     # G&M alignment is its own one-shot saturation adjustment with a local
     # `ε ≥ -qᶜˡ` cap, and the cloud budget at the limiter starts from the already

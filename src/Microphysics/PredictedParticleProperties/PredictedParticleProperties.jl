@@ -48,6 +48,8 @@ export
     # Main scheme type
     PredictedParticlePropertiesMicrophysics,
     GridMeanCondensation,
+    UniformActivationSink,
+    ProportionalActivationSink,
     SubgridCondensation,
     CloudCondensationOnly,
     AllProcesses,
@@ -151,7 +153,11 @@ using Breeze.Thermodynamics: WarmPhaseEquilibrium,
                              vapor_gas_constant,
                              with_moisture
 using Breeze.Utils: @adapt_architecture,
+                    AbstractArithmetic,
+                    ApproximateDivision,
+                    IEEEArithmetic,
                     chebyshev_gauss_nodes_weights,
+                    @withmath,
                     jacobian_diameter_transform,
                     safe_divide,
                     transform_to_diameter

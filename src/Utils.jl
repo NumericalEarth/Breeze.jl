@@ -8,6 +8,11 @@ module Utils
 
 export sum_properties,
        safe_divide,
+       divide,
+       @withmath,
+       AbstractArithmetic,
+       IEEEArithmetic,
+       ApproximateDivision,
        chebyshev_gauss_nodes_weights,
        transform_to_diameter,
        jacobian_diameter_transform,
@@ -78,13 +83,115 @@ sum_properties((a=1, b=2, c=4), (:a, :c))
 end
 
 #####
+##### Kernel arithmetic
+#####
+
+"""
+$(DocStringExtensions.TYPEDEF)
+
+Supertype of the arithmetic options of kernels: [`IEEEArithmetic`](@ref),
+[`ApproximateDivision`](@ref), and the fast-math mode of the P3 microphysics.
+"""
+abstract type AbstractArithmetic end
+
+"""
+$(DocStringExtensions.TYPEDEF)
+
+IEEE-compliant arithmetic: every operation is correctly rounded. The default wherever a kernel
+takes an `arithmetic` option.
+"""
+struct IEEEArithmetic <: AbstractArithmetic end
+
+"""
+$(DocStringExtensions.TYPEDEF)
+
+Evaluate Float32 divisions with the GPU's approximate division and leave every other operation
+IEEE-compliant. On CUDA GPUs a correctly rounded Float32 division costs about twelve times as
+much as the approximate one, which is a reciprocal followed by a correction and has a relative
+error of at most 1.4 × 10⁻⁷ (correct rounding gives 6 × 10⁻⁸). Zero, infinite and not-a-number
+operands give the same results as IEEE division. Float64 divisions, and all divisions on CPUs,
+remain IEEE-compliant.
+
+It acts where code divides with [`divide`](@ref) or [`@withmath`](@ref): in the P3 microphysics kernels, selected with
+`PredictedParticlePropertiesMicrophysics(arithmetic = ApproximateDivision())`.
+"""
+struct ApproximateDivision <: AbstractArithmetic end
+
+# TODO: the uses of `@withmath` exist only because the GPU compiler has no option for
+# approximate division alone. With the option requested in
+# https://github.com/JuliaGPU/CUDA.jl/issues/3783, `ApproximateDivision` would instead choose the
+# device a kernel is compiled for, as P3's `FastArithmetic` does, and every
+# `@withmath arithmetic x / y` would return to `x / y`.
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+Return `x / y`, evaluated as `arithmetic` prescribes: the approximate division of the device for
+Float32 operands with [`ApproximateDivision`](@ref), and IEEE division otherwise.
+
+```jldoctest
+using Breeze.Utils: ApproximateDivision, IEEEArithmetic, divide
+
+divide(IEEEArithmetic(), 1.0, 4.0), divide(ApproximateDivision(), 1.0, 4.0)
+
+# output
+(0.25, 0.25)
+```
+"""
+@inline divide(arithmetic, x, y) = x / y
+
+# `afn` permits the approximate division of the target and nothing else: no reassociation and no
+# assumption about infinities or not-a-numbers. CPU targets have no approximate division and
+# evaluate this as IEEE division.
+@inline divide(::ApproximateDivision, x::Float32, y::Float32) =
+    Base.llvmcall("%3 = fdiv afn float %0, %1\nret float %3", Float32, Tuple{Float32, Float32}, x, y)
+
+# Integer operands are converted as `/` converts them
+@inline divide(arithmetic::ApproximateDivision, x::Float32, y::Integer) = divide(arithmetic, x, Float32(y))
+@inline divide(arithmetic::ApproximateDivision, x::Integer, y::Float32) = divide(arithmetic, Float32(x), y)
+
+"""
+    @withmath arithmetic expression
+
+Evaluate `expression` with each of its divisions `x / y` written as
+[`divide`](@ref)`(arithmetic, x, y)`, so that code that takes an `arithmetic` option reads as
+ordinary math. Only the divisions written in `expression` are affected: a function that it calls
+divides as that function prescribes. `arithmetic` is a variable or a property, such as
+`p3.arithmetic`.
+
+```jldoctest
+using Breeze.Utils: @withmath, ApproximateDivision
+
+arithmetic = ApproximateDivision()
+@withmath arithmetic (1.0 + 2.0) / max(4.0, 3.0)
+
+# output
+0.75
+```
+"""
+macro withmath(arithmetic, expression)
+    return esc(divide_with(arithmetic, expression))
+end
+
+divide_with(arithmetic, expression) = expression
+
+function divide_with(arithmetic, expression::Expr)
+    expression.head === :quote && return expression
+    arguments = map(argument -> divide_with(arithmetic, argument), expression.args)
+    if expression.head === :call && length(arguments) == 3 && arguments[1] === :/
+        return Expr(:call, GlobalRef(@__MODULE__, :divide), arithmetic, arguments[2], arguments[3])
+    end
+    return Expr(expression.head, arguments...)
+end
+
+#####
 ##### Guarded arithmetic
 #####
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
-Return `a / b`, or `default` where `b` is exactly zero. Branch-free, so it is
+Return `a / b`, or `default` where `b` is exactly zero, divided as `arithmetic` prescribes (see
+[`divide`](@ref)). Branch-free, so it is
 safe inside GPU kernels.
 
 ```jldoctest
@@ -95,13 +202,13 @@ safe_divide(1.0, 0.0, -1.0)
 -1.0
 ```
 """
-@inline function safe_divide(a, b, default)
+@inline function safe_divide(a, b, default, arithmetic = IEEEArithmetic())
     # Select both operands before dividing. Selecting the result can leave
     # a division by zero in the reverse pass, even with a zero output seed.
     absent = iszero(b)
     numerator = ifelse(absent, default, a)
     denominator = ifelse(absent, one(b), b)
-    return numerator / denominator
+    return divide(arithmetic, numerator, denominator)
 end
 
 #####

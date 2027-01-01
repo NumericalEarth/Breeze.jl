@@ -23,14 +23,14 @@ end
 # `rime_density` needs the same mass-weighted speed to form the Cober-List rime-impact
 # parameter, so both call these helpers rather than repeating the arithmetic with their
 # own gravitational acceleration.
-@inline cloud_stokes_prefactor(g, ρᴸ, η, floors) =
-    g * ρᴸ / (18 * max(η, oftype(η, floors.divisor)))
+@inline cloud_stokes_prefactor(g, ρᴸ, η, floors, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic g * ρᴸ / (18 * max(η, oftype(η, floors.divisor)))
 
-@inline cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ) =
-    stokes_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4) / λᶜˡ^2
+@inline cloud_mass_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic stokes_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4) / λᶜˡ^2
 
-@inline cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ) =
-    stokes_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1) / λᶜˡ^2
+@inline cloud_number_weighted_stokes_velocity(stokes_prefactor, μᶜˡ, λᶜˡ, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic stokes_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1) / λᶜˡ^2
 
 # `μᶜˡ` and `λᶜˡ` are the cloud-DSD shape/slope diagnosed by `diagnose_cloud_size_distribution`;
 # the caller passes the values already computed in `p3_fall_speed_properties`
@@ -40,10 +40,10 @@ end
     η = ν * ρ
     g = p3_gravitational_acceleration(constants, FT)
     stokes_prefactor = cloud_stokes_prefactor(g, p3.process_rates.liquid_water_density, η,
-                                              p3.process_rates.floors)
+                                              p3.process_rates.floors, p3.arithmetic)
     active = qᶜˡ >= p3.minimum_mass_fraction
     # The two moments share `a_cn / λᶜˡ²`, so divide once.
-    scaled_prefactor = stokes_prefactor / λᶜˡ^2
+    scaled_prefactor = @withmath p3.arithmetic stokes_prefactor / λᶜˡ^2
     mass_weighted = scaled_prefactor * (μᶜˡ + 5) * (μᶜˡ + 4)
     number_weighted = scaled_prefactor * (μᶜˡ + 2) * (μᶜˡ + 1)
     return CloudTerminalVelocities{FT}(ifelse(active, mass_weighted, zero(FT)),
@@ -70,7 +70,7 @@ table lookups.
     ρ_correction = rain_air_density_correction(parameters, ρ⁻ᵅ)
 
     # Same λʳ the process rates use.
-    log_slope = log10(rain_slope_parameter(qʳ₊, nʳ, parameters))
+    log_slope = log10(rain_slope_parameter(qʳ₊, nʳ, parameters, p3.arithmetic))
 
     mass_weighted_velocity = p3.rain.velocity_mass(log_slope) * ρ_correction
     number_weighted_velocity = p3.rain.velocity_number(log_slope) * ρ_correction
@@ -113,9 +113,9 @@ and [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
 
     # Mean ice particle mass
-    m̄ = qⁱ₊ / nⁱ₊
+    m̄ = @withmath p3.arithmetic qⁱ₊ / nⁱ₊
 
-    ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ)
+    ρ_correction = ice_air_density_correction(parameters, ρ₀, ρ, p3.arithmetic)
 
     # No velocity clamping is applied; the table bounds are sufficient.
     velocity = tabulated_fall_speed(fs.mass_weighted, m̄, Fᶠ, Fˡ,
@@ -184,7 +184,7 @@ speed framework.
     # --- Shared computation (done once instead of twice) ---
     qⁱ₊ = max(0, qⁱ)
     nⁱ₊ = max(nⁱ, p3.minimum_number_per_unit_mass)
-    m̄ = qⁱ₊ / nⁱ₊
+    m̄ = @withmath p3.arithmetic qⁱ₊ / nⁱ₊
 
     ρ_correction = ice_air_density_correction(p3, ρ⁻ᵅ)
 
