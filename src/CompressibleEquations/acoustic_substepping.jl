@@ -644,8 +644,8 @@ end
 # The bottom face holds no perturbation of its own ((ρw)′ = 0 there): its momentum is the terrain
 # flux of the horizontal perturbations, as with `TerrainRelativeFlux`.
 @inline function loop_recovered_vertical_momentum(i, j, k, grid, ::CartesianVerticalMomentum, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
-    k == 1 && return acoustic_recovered_vertical_momentum(i, j, k, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
-    return @inbounds ρwᴸ_ccf + ρw′[i, j, k]
+    bottom = acoustic_recovered_vertical_momentum(i, j, 1, grid, dynamics, ρwᴸ_ccf, ρu′, ρv′, ρw′)
+    return @inbounds ifelse(k == 1, bottom, ρwᴸ_ccf + ρw′[i, j, k])
 end
 
 # The sum of (ρw)′ over the substeps becomes the sum of the flux through the coordinate surfaces

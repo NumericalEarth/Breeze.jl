@@ -696,7 +696,7 @@ Return a [`FusedHorizontalMomentumUpdate`](@ref). `columns = true` takes one thr
 `stage_folds` is `true`, `false` or `(; tendency, damping)`.
 """
 function FusedHorizontalMomentumUpdate(; launch_configuration = LaunchConfiguration(), columns = true, workgroup = (128, 1),
-                             maximum_registers = nothing, stage_folds = true)
+                             maximum_registers = 80, stage_folds = true)
     launch_configuration isa Union{Nothing, LaunchConfiguration} ||
         throw(ArgumentError("`launch_configuration` must be `nothing` or a `LaunchConfiguration`"))
 

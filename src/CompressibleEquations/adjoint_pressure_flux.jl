@@ -602,8 +602,8 @@ end
 
 # The interior faces' terrain flux for `CartesianVerticalMomentum`: the bottom face is the wall
 @inline function terrain_momentum_flux(i, j, k, grid, d::AdjointPressureFluxDynamics, u, v)
-    k == 1 && return zero(grid)
-    return adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
+    flux = adjoint_mass_flux(i, j, k, grid, u, v, terrain_workspace(d).geometry)
+    return ifelse(k == 1, zero(grid), flux)
 end
 
 # Per level the slope sum S(k), shared by the faces below and above (`ThreeSweepColumn`)
