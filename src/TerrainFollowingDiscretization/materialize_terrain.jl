@@ -205,7 +205,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Build a `TerrainMetrics` for a materialized `TerrainFollowingVerticalDiscretization`
 grid. On such grids the terrain *slope* used by the dynamics comes from the grid
 `∂z∂x` operator (formulation decay), so this object only carries the
-`pressure_gradient_stencil`, `z_top`, and a representative terrain field.
+`terrain_discretization`, `z_top`, and a representative terrain field.
 """
 build_terrain_metrics(grid, stencil) = terrain_metrics_for_formulation(grid.z.formulation, stencil)
 
