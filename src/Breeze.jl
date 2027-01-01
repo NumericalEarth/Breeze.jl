@@ -54,6 +54,7 @@ export
     AllSkyOptics,
     EcCKDOptics,
     CloudScatteringTables,
+    StreamedColumnKernels,
     OverlyingAtmosphereColumn,
     standard_atmosphere_temperature,
     AbstractSolarPosition,

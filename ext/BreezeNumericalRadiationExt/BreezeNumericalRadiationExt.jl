@@ -12,7 +12,8 @@ module BreezeNumericalRadiationExt
 using Breeze
 
 using Breeze.AtmosphereModels: AtmosphereModels, RadiativeTransferModel, SurfaceRadiation, resolve_column_batch_rows,
-                               EcCKDOptics, CloudScatteringTables, OverlyingAtmosphereColumn, BackgroundAtmosphere,
+                               EcCKDOptics, StreamedColumnKernels, CloudScatteringTables,
+                               OverlyingAtmosphereColumn, BackgroundAtmosphere,
                                ConstantRadiusParticles, AbstractSolarPosition, ApparentSolarPosition,
                                materialize_background_atmosphere, materialize_surface_property,
                                validate_surface_fractions, constant_field_property, resolve_surface_albedos,

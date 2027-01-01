@@ -1,7 +1,7 @@
 #####
 ##### Column kernels that sum the g points as they sweep
 #####
-##### On a GPU, a radiation model that updates its fluxes between solves runs these two kernels instead
+##### With `StreamedColumnKernels`, a model on a GPU that updates its fluxes between solves runs these two instead
 ##### of the g-point kernels and sums of `radiative_transfer_kernels.jl`. A work group holds all g points
 ##### of a few columns. The fluxes of a few faces at a time go through local memory, where one work item
 ##### per face sums them over the g points, in their order. The longwave solver has no scattering, so its
@@ -47,6 +47,19 @@ function merge_well_mixed_gases(gas_model::EcCKDTabulatedGasOpticsModel{FT, Name
     fields = merge(fields, merged, (; gas_reference_mole_fractions = zeros(FT, 2)))
     arrays = Base.front(Tuple(fields))
     return EcCKDTabulatedGasOpticsModel{FT, (:dry_air, :O₃), map(typeof, arrays)...}(arrays..., gas_model.stefan_boltzmann)
+end
+
+# The merged gas model of the streamed kernels, or `nothing` for the default kernels
+streamed_gas_model(::Nothing, arch, gas_model, mole_fractions) = nothing
+streamed_gas_model(::StreamedColumnKernels, arch, gas_model, mole_fractions) = nothing
+
+function streamed_gas_model(::StreamedColumnKernels, arch::GPU, gas_model, mole_fractions)
+    merged = merge_well_mixed_gases(adapt(Array, gas_model), mole_fractions)
+    isnothing(merged) &&
+        throw(ArgumentError("StreamedColumnKernels needs a tabulated gas model with the gases $ECCKD_GAS_NAMES, no absorption " *
+                            "of water vapor outside its own table, and at least $(2STREAMED_FACES) g points in each band; " *
+                            "omit `column_kernels` to use the default kernels."))
+    return adapt(array_type(arch){eltype(merged.longwave_weights)}, merged)
 end
 
 streams_g_point_sums(arch, rtm) = false

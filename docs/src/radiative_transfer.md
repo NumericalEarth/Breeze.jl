@@ -407,6 +407,18 @@ absorption only and neglects longwave cloud scattering (ecRad's
 With
 `clouds = nothing` (the default) the sky is clear whatever the microphysics holds.
 
+### Faster kernels on a GPU
+
+[`StreamedColumnKernels`](@ref) selects kernels that sum the fluxes over the g-points as they sweep through the layers,
+and that solve the longwave response to the surface temperature in the same sweep:
+
+```julia
+optics = EcCKDOptics(column_kernels = StreamedColumnKernels())
+```
+
+They run on a single GPU in models that update their radiation between solves; elsewhere the default kernels run. Their
+fluxes agree with those of the default kernels to rounding, but not bitwise, so they are not the default.
+
 ### Which particles contribute to cloud optics?
 
 Both ecCKD and RRTMGP obtain cloud properties from the microphysics scheme through

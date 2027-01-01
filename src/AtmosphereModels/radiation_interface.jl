@@ -286,6 +286,24 @@ Base.show(io::IO, tables::CloudScatteringTables) =
 """
 $(TYPEDEF)
 
+Opt-in GPU kernels for [`EcCKDOptics`](@ref), passed as its `column_kernels`. Each work group holds all
+g points of a few columns and sums the fluxes over them as it sweeps through the layers, and the longwave
+response to the surface temperature comes from the same sweep as the fluxes. This is faster than the
+default kernels. The fluxes agree with theirs to rounding but are not bitwise identical.
+
+They run on a single `GPU()`, in a model that updates its radiation between solves and whose surface
+temperature can change. Anywhere else, including on a `CPU()`, the default kernels run. They need a
+tabulated gas model with the gases of the ecCKD reference models, and store a second set of absorption
+tables, merged into two gases.
+"""
+struct StreamedColumnKernels end
+
+Base.summary(::StreamedColumnKernels) = "StreamedColumnKernels()"
+Base.show(io::IO, kernels::StreamedColumnKernels) = print(io, summary(kernels))
+
+"""
+$(TYPEDEF)
+
 Full-spectrum radiation with the ecCKD correlated-*k* gas optics of
 [Hogan & Matricardi (2022)](@cite HoganMatricardi2022), solved column by column by
 NumericalRadiation.jl. Can be used as the optics argument of [`RadiativeTransferModel`](@ref)
@@ -306,6 +324,8 @@ Fields:
   Planck-source tables of a gas model read from files, or `nothing` for NumericalRadiation's default.
   `NumericalRadiation.FixedBinarySearch()` has no data-dependent loop exit, which Reactant's
   while-loop raising needs to differentiate through the gas optics
+- `column_kernels`: [`StreamedColumnKernels`](@ref) for faster GPU kernels, whose fluxes differ by rounding,
+  or `nothing` for the default kernels
 
 ```jldoctest
 julia> using Breeze
@@ -321,10 +341,11 @@ EcCKDOptics
 └── clouds: CloudScatteringTables(liquid=:mie_droplet, ice=:baum_general_habit_mixture)
 ```
 """
-struct EcCKDOptics{M, C, S} <: AbstractOptics
+struct EcCKDOptics{M, C, S, K} <: AbstractOptics
     gas_model :: M
     clouds :: C
     lookup_search :: S
+    column_kernels :: K
 end
 
 """
@@ -333,10 +354,11 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Construct [`EcCKDOptics`](@ref) with the reference `gas_model` (default `:climate_32x32`) and,
 for all-sky radiation, [`CloudScatteringTables`](@ref) as `clouds` (default `nothing`: clear sky).
 `lookup_search` (default `nothing`: NumericalRadiation's default) selects how the gas optics tables
-are bracketed.
+are bracketed. `column_kernels` (default `nothing`: the default kernels) can be
+[`StreamedColumnKernels`](@ref) for faster GPU kernels.
 """
-EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing) =
-    EcCKDOptics(gas_model, clouds, lookup_search)
+EcCKDOptics(gas_model = :climate_32x32; clouds = nothing, lookup_search = nothing, column_kernels = nothing) =
+    EcCKDOptics(gas_model, clouds, lookup_search, column_kernels)
 
 # Selectors and paths are shown as literals; a preloaded gas optics model by its summary
 optics_selector_string(x::Union{Symbol, AbstractString, NamedTuple}) = repr(x)
@@ -345,11 +367,11 @@ optics_selector_string(x) = summary(x)
 function Base.show(io::IO, optics::EcCKDOptics)
     print(io, "EcCKDOptics", "\n",
           "├── gas_model: ", optics_selector_string(optics.gas_model), "\n")
-    if isnothing(optics.lookup_search)
-        print(io, "└── clouds: ", optics.clouds)
-    else
-        print(io, "├── clouds: ", optics.clouds, "\n",
-                  "└── lookup_search: ", optics.lookup_search)
+    options = filter(!isnothing ∘ last, (:lookup_search => optics.lookup_search,
+                                         :column_kernels => optics.column_kernels))
+    print(io, isempty(options) ? "└── " : "├── ", "clouds: ", optics.clouds)
+    for (n, (name, option)) in enumerate(options)
+        print(io, "\n", n == length(options) ? "└── " : "├── ", name, ": ", option)
     end
 end
 
