@@ -182,11 +182,11 @@ end
 #####
 ##### TEMPORARY: two additions to Oceananigans
 #####
-##### Remove this section when Oceananigans PR #WG (https://github.com/CliMA/Oceananigans.jl/pull/WG) and
-##### PR #WS (https://github.com/CliMA/Oceananigans.jl/pull/WS) are released.
+##### Remove this section when Oceananigans PR #6928 (https://github.com/CliMA/Oceananigans.jl/pull/6928) and
+##### PR #6929 (https://github.com/CliMA/Oceananigans.jl/pull/6929) are released.
 #####
 
-# PR #WG: `launch!(arch, grid, workspec, kernel!, args...; workgroup)`
+# PR #6928: `launch!(arch, grid, workspec, kernel!, args...; workgroup)`
 launch_with_workgroup!(::Nothing, arch, grid, workspec, kernel!::K, args::Vararg{Any, N}) where {K, N} =
     launch!(arch, grid, workspec, kernel!, args...)
 
@@ -198,7 +198,7 @@ function launch_with_workgroup!(workgroup, arch, grid, workspec, kernel!::K, arg
     return nothing
 end
 
-# PR #WS: `Oceananigans.Advection.WholeStencils`, for kernels launched only where every node of the stencil has data
+# PR #6929: `Oceananigans.Advection.WholeStencils`, for kernels launched only where every node of the stencil has data
 struct WholeStencils end
 
 const WholeStencilScheme = Union{Centered{<:Any, <:Any, <:Any, WholeStencils},

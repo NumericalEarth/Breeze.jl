@@ -147,7 +147,7 @@ end
     cᵢ = @inbounds c[i, j, k]
     cᵐⁱⁿ, cᵐᵃˣ, ω̂₁ = scheme.bounds.minimum_value, scheme.bounds.maximum_value, scheme.bounds.maximum_cfl
 
-    if (cᵢ ≤ cᵐⁱⁿ) | (cᵢ ≥ cᵐᵃˣ) # no room on one side, whatever the reconstructions are
+    if (cᵢ ≤ cᵐⁱⁿ) | (cᵢ ≥ cᵐᵃˣ) # no room on one side, as with max(distance, 0), whatever the reconstructions are
         @inbounds θ[i, j, k] = 0
     else
         κ = ω̂₁ / (1 - 2ω̂₁)
