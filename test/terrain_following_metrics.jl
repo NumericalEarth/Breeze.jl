@@ -10,7 +10,7 @@ using Breeze.CompressibleEquations: compute_contravariant_velocity!, sponge_rhs,
 using Oceananigans
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Oceananigans.Grids: rnode, xnode, znode, XDirection, YDirection
-using Oceananigans.Operators: divᶜᶜᶜ
+using Oceananigans.Operators: divᶜᶜᶜ, Δz, Δz⁻¹
 using Test
 
 @allowscalar begin
@@ -681,6 +681,22 @@ using Test
                     @test abs(op(i, j, k, grid, value, ϕ)) < tol
                 end
             end
+        end
+    end
+
+    @testset "Reciprocal vertical spacing over terrain [$(nameof(typeof(formulation)))]" for formulation in (LinearDecay(),
+                                                                                    TwoLevelDecay(large_scale_height = 4000, small_scale_height = 1000))
+        z_faces = TerrainFollowingVerticalDiscretization([5000 * (k / 6)^1.3 for k in 0:6]; formulation)
+        grid = RectilinearGrid(default_arch; size = (8, 6, 6), halo = (3, 3, 3), x = (0, 8000), y = (0, 6000),
+                               z = z_faces, topology = (Bounded, Periodic, Bounded))
+        materialize_terrain!(grid, (x, y) -> 300 * (1 + sinpi(x / 4000) * cospi(y / 3000)))
+        rebuilt = Oceananigans.Architectures.on_architecture(Oceananigans.Architectures.CPU(), grid)
+        locations = Iterators.product((Center(), Face()), (Center(), Face()), (Center(), Face()))
+
+        # In the halos too, where the horizontal fluxes of the first and last cells read it
+        for g in (grid, rebuilt), (ℓx, ℓy, ℓz) in locations
+            @test all(Δz⁻¹(i, j, k, g, ℓx, ℓy, ℓz) * Δz(i, j, k, g, ℓx, ℓy, ℓz) ≈ 1
+                      for i in -1:10, j in -1:8, k in 1:6)
         end
     end
 

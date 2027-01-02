@@ -9,12 +9,14 @@
 ##### materialize pattern. All geometry stays in `grid.z`.
 #####
 
-using Oceananigans.Grids: new_data
-using Oceananigans.Operators: δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ
+using Oceananigans.Grids: new_data, halo_size
+using Oceananigans.Operators: δxᶠᶜᶜ, δyᶜᶠᶜ, Δx⁻¹ᶠᶜᶜ, Δy⁻¹ᶜᶠᶜ, σⁿ
+using Oceananigans.Utils: KernelParameters
 
 @inline centered_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Center, Nothing), topo, sz, halo)
 @inline xface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Face,   Center, Nothing), topo, sz, halo)
 @inline yface_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Center, Face,   Nothing), topo, sz, halo)
+@inline edge_data(FT, arch, topo, sz, halo) = new_data(FT, arch, (Face, Face, Nothing), topo, sz, halo)
 
 function allocate_formulation(f::LinearDecay, FT, arch, sz, halo, topo, z_top)
     # If the user-supplied formulation is already materialised (h ≠ nothing —
@@ -23,12 +25,13 @@ function allocate_formulation(f::LinearDecay, FT, arch, sz, halo, topo, z_top)
     # than allocating fresh zero-filled arrays.
     if f.h !== nothing
         return Oceananigans.Architectures.on_architecture(arch,
-            LinearDecay(convert(FT, z_top), f.h, f.∂x_h, f.∂y_h))
+            LinearDecay(convert(FT, z_top), f.h, f.∂x_h, f.∂y_h, f.σ⁻¹))
     end
     h    = centered_data(FT, arch, topo, sz, halo); fill!(h, 0)
     ∂x_h = xface_data(FT, arch, topo, sz, halo); fill!(∂x_h, 0)
     ∂y_h = yface_data(FT, arch, topo, sz, halo); fill!(∂y_h, 0)
-    return LinearDecay(convert(FT, z_top), h, ∂x_h, ∂y_h)
+    σ⁻¹ = map(data -> fill!(data(FT, arch, topo, sz, halo), 1), (centered_data, xface_data, yface_data, edge_data))
+    return LinearDecay(convert(FT, z_top), h, ∂x_h, ∂y_h, σ⁻¹)
 end
 
 # 1D-in-z basis component (Center or Face in z, singleton x, y), zero-filled.
@@ -121,7 +124,19 @@ function materialize_formulation!(f::LinearDecay, grid, topography)
     h_field = terrain_height_field(grid, topography)
     parent(f.h) .= parent(h_field)
     fill_terrain_slopes!(f.∂x_h, f.∂y_h, h_field, grid)
+    # Halos included, apart from the outermost faces, which have terrain on one side only
+    i, j = map((N, H) -> (1 - H + (H > 0)):(N + H), size(grid)[1:2], halo_size(grid)[1:2])
+    launch!(architecture(grid), grid, KernelParameters(i, j), _compute_inverse_σ!, f.σ⁻¹, grid)
     return nothing
+end
+
+@kernel function _compute_inverse_σ!(σ⁻¹, grid)
+    i, j = @index(Global, NTuple)
+    c, f = Center(), Face()
+    @inbounds σ⁻¹[1][i, j, 1] = 1 / σⁿ(i, j, 1, grid, c, c, c)
+    @inbounds σ⁻¹[2][i, j, 1] = 1 / σⁿ(i, j, 1, grid, f, c, c)
+    @inbounds σ⁻¹[3][i, j, 1] = 1 / σⁿ(i, j, 1, grid, c, f, c)
+    @inbounds σ⁻¹[4][i, j, 1] = 1 / σⁿ(i, j, 1, grid, f, f, c)
 end
 
 function materialize_formulation!(f::TwoLevelDecay, grid, topography)

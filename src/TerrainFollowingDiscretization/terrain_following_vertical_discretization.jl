@@ -195,6 +195,10 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
 @inline Oceananigans.Grids._node(i, j, k, grid::TerrainFollowingGrid, ℓx::Nothing, ℓy::Nothing, ℓz::Nothing) =
     tuple()
 
+# 1 / Δz, by the stored reciprocals of Δr and σ where σ is the same at every level
+@inline inverse_spacing(i, j, k, grid, formulation, Δz, Δr⁻¹, ℓx, ℓy) = 1 / Δz(i, j, k, grid)
+@inline inverse_spacing(i, j, k, grid, f::LinearDecay, Δz, Δr⁻¹, ℓx, ℓy) = Δr⁻¹(i, j, k, grid) * inverse_σ(i, j, f, ℓx, ℓy)
+
 # Vertical spacing = reference spacing × Jacobian, mirroring the mutable-grid
 # operators but dispatching on the terrain-following grid type. The reciprocal
 # spacing must be overridden too: Oceananigans otherwise reads the
@@ -203,6 +207,7 @@ for LX in (:ᶠ, :ᶜ), LY in (:ᶠ, :ᶜ), LZ in (:ᶠ, :ᶜ)
     zspacing = Symbol(:Δz, LX, LY, LZ)
     rspacing = Symbol(:Δr, LX, LY, LZ)
     rcp_zspacing = Symbol(:Δz⁻¹, LX, LY, LZ)
+    rcp_rspacing = Symbol(:Δr⁻¹, LX, LY, LZ)
     ℓx = LX == :ᶜ ? :Center : :Face
     ℓy = LY == :ᶜ ? :Center : :Face
     ℓz = LZ == :ᶜ ? :Center : :Face
@@ -211,7 +216,7 @@ for LX in (:ᶠ, :ᶜ), LY in (:ᶠ, :ᶜ), LZ in (:ᶠ, :ᶜ)
             Oceananigans.Operators.$rspacing(i, j, k, grid) * Oceananigans.Operators.σⁿ(i, j, k, grid, $ℓx(), $ℓy(), $ℓz())
 
         @inline Oceananigans.Operators.$rcp_zspacing(i, j, k, grid::TerrainFollowingGrid) =
-            1 / Oceananigans.Operators.$zspacing(i, j, k, grid)
+            inverse_spacing(i, j, k, grid, grid.z.formulation, Oceananigans.Operators.$zspacing, Oceananigans.Operators.$rcp_rspacing, $ℓx(), $ℓy())
     end
 end
 
