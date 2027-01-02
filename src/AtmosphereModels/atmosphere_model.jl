@@ -95,6 +95,7 @@ end
 # `SingleColumnMode` module extends these for per-column *arrays* (single-column ensembles), which it
 # maps/moves to the grid architecture so they can be indexed inside GPU kernels.
 materialize_closure(closure, scalar_names, arch) = with_tracers(scalar_names, closure)
+materialize_closure(closures::Tuple, scalar_names, arch) = map(closure -> materialize_closure(closure, scalar_names, arch), closures)
 materialize_coriolis(coriolis, arch) = coriolis
 
 """
