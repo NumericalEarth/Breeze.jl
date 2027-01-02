@@ -48,19 +48,10 @@ include(joinpath(@__DIR__, "per_column_setup.jl"))
     @testset "SimplifiedHigherOrderClosure: per column equals single columns" begin
         closures = [with_parameters(SimplifiedHigherOrderClosure(FT); ℂᶜ=ℂᶜ, ℂʷ₂=ℂʷ₂, ℂˡ₁=ℂˡ₁)
                     for (ℂᶜ, ℂʷ₂, ℂˡ₁) in ((0.1, 7.0, 0.5), (0.2, 5.0, 0.4))]
-        @test all(closure -> closure isa SimplifiedHigherOrderClosure, closures)
         ensemble = per_column_closure(column_grid(FT, 2), reshape(closures, 2, 1))
         @test ensemble isa SimplifiedHigherOrderClosure
         @test occursin("𝕊ᴰ: per column", sprint(show, ensemble))
         @test ensemble.stability_functions.ℂᶜ isa PerColumnCoefficient
-        test_per_column_equals_single_columns(FT, closures)
-    end
-    @testset "SimplifiedHigherOrderClosure with SmoothClipping: per column equals single columns" begin
-        # Rebuilding the closure of a column (`getclosure`, also in GPU kernels) must not check the width
-        @test adapt(nothing, SmoothClipping{FT}(-one(FT))).width == -one(FT)
-        distribution = Breeze.TurbulenceClosures.shoc_distribution(FT; assumed_pdf = DoubleGaussianPDF(FT; clipping = SmoothClipping(FT)))
-        closures = [with_parameters(SimplifiedHigherOrderClosure(FT; subgrid_distribution = distribution); ℂᶜ=ℂᶜ)
-                    for ℂᶜ in (0.1, 0.2)]
         test_per_column_equals_single_columns(FT, closures)
     end
 

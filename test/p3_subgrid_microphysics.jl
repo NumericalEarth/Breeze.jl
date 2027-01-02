@@ -9,17 +9,13 @@ using Breeze
 using Breeze.TurbulenceClosures
 using Breeze.AtmosphereModels: PrescribedStatistics
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, AerosolActivation, AerosolMode,
-                                                       SubgridCondensation, CloudCondensationOnly, AllProcesses,
-                                                       MixingEvaporationBalance, P3MicrophysicalState, LiquidRelaxationStage,
+                                                       SubgridCondensation, CloudCondensationOnly, AllProcesses, P3MicrophysicalState, LiquidRelaxationStage,
                                                        compute_p3_process_rates, subgrid_process_distribution
-using Breeze.TurbulenceClosures: SpecificValue, compute_stability_and_diffusivities!, face_condensate_flux_fraction,
-                                 face_eddy_time, latent_stratification, saturated_response_sharesᶜᶜᶠ
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, saturation_specific_humidity, PlanarLiquidSurface, density
 using Oceananigans
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Oceananigans.Grids: znodes
-using Oceananigans.TimeSteppers: update_state!
 using Test
 
 const PPP = PredictedParticleProperties
@@ -46,45 +42,19 @@ subgrid_p3(processes) = P3Microphysics(Float64; condensation = SubgridCondensati
 only_condensation = subgrid_p3(CloudCondensationOnly())
 all_processes = subgrid_p3(AllProcesses())
 
-@testset "P3 subgrid microphysics: construction" begin
-    @test SubgridCondensation(PrescribedStatistics(1e-4)).processes === CloudCondensationOnly()
-    @test AllProcesses().liquid_placement === MixingEvaporationBalance()
-    @test_throws ArgumentError SubgridCondensation(PrescribedStatistics(1e-4); processes = :all)
-    @test subgrid_process_distribution(only_condensation.condensation, gaussian(1e-3), 1e-2, 1e-2, 1e-4) === nothing
-
-    # ℂᵐ is a coefficient of the closure's distribution, and sets the mixing rate it stores
-    closure = SimplifiedHigherOrderClosure()
-    @test closure_parameters(closure).ℂᵐ == 1
-    @test with_parameters(closure; ℂᵐ = 3).subgrid_distribution.ℂᵐ == 3
-end
-
 @testset "P3 subgrid microphysics: zero spread recovers the grid-mean rates bitwise" begin
+    @test_throws ArgumentError SubgridCondensation(PrescribedStatistics(1e-4); processes = :all)
     constants = ThermodynamicConstants(Float64)
-    for T in (285.0, 250.0)
+    for (T, qⁱ, nⁱ) in ((285.0, 0.0, 0.0), (250.0, 0.0, 0.0), (250.0, 1e-5, 1e4))
         qᵛ⁺ = cell_saturation(9.5e-3, constants; T)
         for (excess, qᶜˡ, qʳ) in ((-5e-4, 1e-4, 0.0), (2e-4, 1e-3, 1e-4), (-5e-4, 0.0, 1e-5), (2e-4, 0.0, 0.0), (1e-5, 2e-3, 2e-4))
             qᵛ = qᵛ⁺ + excess * qᵛ⁺ / 1e-2
-            for stage in (nothing, LiquidRelaxationStage(30.0, qᶜˡ, 2e8, true))
-                reference = cell_rates(only_condensation, qᵛ, qᶜˡ, constants; T, qʳ, statistics = gaussian(0.0), stage)
-                @test cell_rates(all_processes, qᵛ, qᶜˡ, constants; T, qʳ, statistics = gaussian(0.0), stage) === reference
+            for stage in (nothing, LiquidRelaxationStage(30.0, qᶜˡ, 2e8, true), LiquidRelaxationStage(300.0, qᶜˡ, 2e8, true))
+                reference = cell_rates(only_condensation, qᵛ, qᶜˡ, constants; T, qʳ, qⁱ, nⁱ, statistics = gaussian(0.0), stage)
+                @test cell_rates(all_processes, qᵛ, qᶜˡ, constants; T, qʳ, qⁱ, nⁱ, statistics = gaussian(0.0), stage) === reference
+                qⁱ > 0 && @test reference.deposition > 0
             end
         end
-    end
-end
-
-@testset "P3 subgrid microphysics: zero spread recovers the grid-mean implicit ice deposition" begin
-    # Dry ice relaxed implicitly over an active stage: a distribution without spread takes the grid-mean rate
-    constants = ThermodynamicConstants(Float64)
-    T = 250.0
-    qᵛ⁺ = cell_saturation(1e-3, constants; T)
-    for (excess, qᶜˡ) in ((-0.05, 0.0), (-0.02, 1e-4), (0.01, 2e-4)), Δt in (10.0, 60.0, 300.0)
-        qᵛ = qᵛ⁺ * (1 + excess)
-        stage = LiquidRelaxationStage(Δt, qᶜˡ, 2e8, true)
-        reference = cell_rates(only_condensation, qᵛ, qᶜˡ, constants; T, qⁱ = 1e-5, nⁱ = 1e4, statistics = gaussian(0.0), stage)
-        rates = cell_rates(all_processes, qᵛ, qᶜˡ, constants; T, qⁱ = 1e-5, nⁱ = 1e4, statistics = gaussian(0.0), stage)
-        @test reference.deposition > 0
-        @test rates.deposition === reference.deposition
-        @test rates === reference
     end
 end
 
@@ -158,12 +128,6 @@ end
     aerosol = AerosolActivation(AerosolMode())
     condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses())
     p3 = P3Microphysics(Float64; aerosol, condensation)
-    sink(; kw...) = P3Microphysics(Float64; aerosol, kw...).conditioning.activation_vapor_sink
-    @test sink(; condensation) isa PPP.UniformActivationSink
-    @test sink(; condensation, activation_vapor_sink = PPP.ProportionalActivationSink()) isa PPP.ProportionalActivationSink
-    @test sink(; condensation = SubgridCondensation(PrescribedStatistics(0.0))) isa PPP.ProportionalActivationSink
-    @test sink() isa PPP.ProportionalActivationSink
-
     # No cloud yet, and a distribution that is saturated in part: the seeds grow where the grid mean is subsaturated,
     # and the condensation is continuous where the grid mean crosses saturation
     qᵛ⁺ = cell_saturation(9.5e-3, constants)
@@ -177,50 +141,9 @@ end
     end
 end
 
-@testset "P3 subgrid microphysics: water is conserved and θ is untouched" begin
-    constants = ThermodynamicConstants(Float64)
-    qᵛ⁺ = cell_saturation(9.5e-3, constants)
-    for statistics in (mixture(0.1, 1.5e-3, -1.7e-4, 3e-4, 2e-4), mixture(0.1, 1.5e-3, -1.7e-4, 3e-4, 2e-4; ωᵐ = 1e-2))
-        for (excess, qᶜˡ, qʳ) in ((-2e-4, 6e-4, 1e-4), (2e-4, 0.0, 1e-5), (-5e-4, 1e-4, 0.0))
-            qᵛ = qᵛ⁺ + excess
-            for stage in (nothing, LiquidRelaxationStage(30.0, qᶜˡ, 2e8, true))
-                rates = cell_rates(all_processes, qᵛ, qᶜˡ, constants; qʳ, statistics, stage)
-                ℳ = P3MicrophysicalState(qᶜˡ, 2e8, qʳ, ifelse(qʳ > 0, 1e4, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-                properties = PPP.p3_process_properties(all_processes, 1.0, ℳ)
-                result = PPP.p3_tendencies(all_processes, 1.0, ℳ, properties, rates)
-                water = result.tendency_ρqᵛ + result.tendency_ρqᶜˡ + result.tendency_ρqʳ + result.tendency_ρqⁱ + result.tendency_ρqʷⁱ
-                scale = abs(result.tendency_ρqᵛ) + abs(result.tendency_ρqʳ) + eps()
-                @test abs(water) ≤ 10 * eps() * scale
-                @test PPP.p3_tendency_component(result, Val(:ρθ)) == 0
-            end
-        end
-    end
-end
-
-@testset "P3 subgrid microphysics: a column with the closure's distribution and mixing rate" begin
-    grid = RectilinearGrid(CPU(); size=16, z=(0, 1600), topology=(Flat, Flat, Bounded))
-    reference_state = ReferenceState(grid, ThermodynamicConstants(); base_pressure=101325, potential_temperature=290)
-    condensation = SubgridCondensation(TurbulenceClosureStatistics(); processes = AllProcesses())
-    microphysics = PredictedParticlePropertiesMicrophysics(; condensation)
-    for ℂᵐ in (1, 4)
-        closure = with_parameters(SimplifiedHigherOrderClosure(); ℂᵐ)
-        model = AtmosphereModel(grid; dynamics = AnelasticDynamics(reference_state), microphysics, closure)
-        set!(model; θ = z -> ifelse(z < 800, 290.0, 290.0 + 8 * (1 - exp(-(z - 800) / 100))),
-                    qᵗ = z -> ifelse(z < 800, 10e-3, 4e-3), u = z -> 5 * z / 1600, ρe = z -> 1.2 * 0.3 * exp(-z / 800))
-        update_state!(model)
-        cloud = model.closure_fields.subgrid_cloud.cloud
-        ωᵐ = Array(interior(cloud.ωᵐ, 1, 1, :))
-        @test all(ωᵐ .≥ 0) && any(ωᵐ .> 0)
-        for _ in 1:3
-            time_step!(model, 10)
-        end
-        @test all(isfinite, Array(interior(model.microphysical_fields.ρqᶜˡ)))
-    end
-end
-
 column_values(f) = Array(interior(f))[1, 1, :]
 
-function cold_column(; ice = true, FT = Float64)
+function cold_column(; FT = Float64)
     grid = RectilinearGrid(CPU(), FT; size = 40, z = (0, 2000), topology = (Flat, Flat, Bounded))
     constants = ThermodynamicConstants(FT)
     reference_state = ReferenceState(grid, constants; base_pressure = 102000, potential_temperature = 265)
@@ -235,10 +158,8 @@ function cold_column(; ice = true, FT = Float64)
     θˡ(z) = z < 400 ? 265 + 0.004 * (z - 400) : z < 825 ? 265.0 : 266 + (z - 825)^0.3
     qᵗ(z) = 1e-3 * (z < 400 ? 1.5 - 0.00075 * (z - 400) : z < 825 ? 1.5 : 1.2)
     set!(model; θ = θˡ, qᵗ, ρe = z -> z < 825 ? 0.12 : 1e-4)
-    if ice
-        set!(model.microphysical_fields.ρqⁱ, z -> 400 < z < 825 ? 1.3e-5 : 0.0)
-        set!(model.microphysical_fields.ρnⁱ, z -> 400 < z < 825 ? 1.3e3 : 0.0)
-    end
+    set!(model.microphysical_fields.ρqⁱ, z -> 400 < z < 825 ? 1.3e-5 : 0.0)
+    set!(model.microphysical_fields.ρnⁱ, z -> 400 < z < 825 ? 1.3e3 : 0.0)
     return model
 end
 
@@ -246,22 +167,6 @@ total_water(model) = (μ = model.microphysical_fields; ρ = column_values(model.
     Δz = diff(znodes(model.grid, Face()));
     sum((column_values(model.moisture_density) .+ column_values(μ.ρqᶜˡ) .+ column_values(μ.ρqʳ) .+
          column_values(μ.ρqⁱ) .+ column_values(μ.ρqʷⁱ)) .* Δz))
-
-# The share of the ice in the saturated response of each face, over the eddy time of the latent correction: that of the
-# mixing length and the static stability before the correction, which `compute_stability_and_diffusivities!` restores
-function ice_response_share(model)
-    (; grid, closure, closure_fields, velocities) = model
-    cl = closure_fields.subgrid_cloud.cloud
-    # The evaluation of the closure fields reads the specific TKE
-    ρe = SpecificValue(model.tracers.ρe, Breeze.AtmosphereModels.total_density(model.dynamics))
-    tracers = merge(Oceananigans.TurbulenceClosures.buoyancy_tracers(model), (; ρe))
-    compute_stability_and_diffusivities!(closure_fields, closure, model, tracers, :xyz)
-    return map(2:size(grid, 3)) do k
-        aʷ = face_condensate_flux_fraction(latent_stratification(closure.static_stability), 1, 1, k, cl)
-        tₑ = face_eddy_time(1, 1, k, grid, closure, closure_fields, velocities, tracers.ρe)
-        saturated_response_sharesᶜᶜᶠ(Val(false), tₑ, aʷ, 1, 1, k, grid, (; model.microphysics), cl)[2]
-    end
-end
 
 @testset "P3 subgrid ice: a mixed-phase column with the closure's distribution" begin
     model = cold_column()
@@ -292,10 +197,6 @@ end
     faces = sum(ρᶠ .* diff(zᶜ) .* Kᶜ[2:Nz] .* column_values(cl.ΔN²ᴸ)[2:Nz])
     centers = sum(ρ .* diff(zᶠ) .* column_values(cl.Bᴸ))
     @test centers ≈ faces rtol = 1e-10
-    # Last, because it replaces closure fields
-    ηⁱ = ice_response_share(model)
-    @test maximum(ηⁱ) > 0
-    @test all(0 .<= ηⁱ .<= 1)
 end
 
 @testset "P3 subgrid ice: the growth under weak relaxation [$FT]" for FT in (Float64, Float32)

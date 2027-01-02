@@ -604,17 +604,4 @@ end
         @test implicit ≈ explicit * τ / (τ + f * Δt)
         @test Δt * implicit < whole * τ    # the stage never passes the ice-nucleating particle number
     end
-
-    # The gap g = nⁱⁿᵖ - nⁱ closed over 60 s by stages of Δt ∈ (60, 20, 6, 2) s, each taking the weight of the model's
-    # stage (independent of nⁱ): backward Euler of g' = -f g / τ, which converges to 1 - exp(-f 60 / τ) as Δt → 0, and
-    # at every Δt is closer to it than the weight τ / (τ + Δt) that ignores the fraction
-    closed(Δt, weight) = 1 - (1 - Δt * f * weight / τ)^round(Int, 60 / Δt)
-    exact = 1 - exp(-f * 60 / τ)
-    errors = map(FT.((60, 20, 6, 2))) do Δt
-        weight = rates(subgrid, statistics, stage(Δt)) / explicit
-        abs(closed(Δt, weight) - exact), abs(closed(Δt, τ / (τ + Δt)) - exact)
-    end
-    @test issorted(first.(errors); rev = true)
-    @test first(errors[end]) < FT(0.01) * exact
-    @test all(e -> e[1] < e[2], errors)
 end

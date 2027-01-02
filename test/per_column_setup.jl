@@ -10,7 +10,6 @@ using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllP
 using Oceananigans
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Grids: ColumnEnsembleSize
-using Adapt: adapt
 using Test
 
 const Nz = 12

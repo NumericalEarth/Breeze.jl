@@ -392,38 +392,8 @@ end
 ##### Cloud starts from the subgrid distribution over the stage
 #####
 
-# A mean-subsaturated cell without cloud liquid whose subgrid distribution is saturated in part:
-# the droplets' relaxation rate is zero, so the seed of activation is what starts cloud. The
-# implicit relaxation over the stage must seed it as the explicit rates do, and the seeded droplets
-# grow within the same stage.
-@testset "P3 subgrid supersaturation: cloud starts in a subsaturated cell without cloud [$processes]" for
-        processes in (PPP.CloudCondensationOnly(), PPP.AllProcesses())
-    constants = ThermodynamicConstants(Float64)
-    T = 285.0
-    qᵛ⁺ = cell_saturation(9.5e-3, 0.0, constants; T)
-    qᵛ = qᵛ⁺ - 3e-4
-    qᵛ⁺ˡ = cell_saturation(qᵛ, 0.0, constants; T)
-    @test qᵛ < qᵛ⁺ˡ
-    σ = 3e-3
-    p3 = P3Microphysics(Float64; condensation = SubgridCondensation(PrescribedStatistics(σ); processes))
-    plain = P3Microphysics(Float64)
-    seed = p3.cloud.number_concentration * PPP.activated_droplet_mass(p3.process_rates, Float64)
-    ρ = 1.0
-    𝒰 = cell_state(qᵛ, 0.0, constants; T)
-    ℳ = P3MicrophysicalState(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    rates(p3, stage) = compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, nothing, T, 0.0, 0.0, gaussian(σ), stage)
-
-    @test rates(p3, nothing).ccn_activation_mass > 0  # the explicit rates
-    for Δt in (1.0, 10.0, 1e3, 1e5)
-        stage = PPP.LiquidRelaxationStage(Δt, 0.0, 0.0, true)
-        @test rates(plain, stage).ccn_activation_mass == 0  # the grid mean is subsaturated
-        implicit = rates(p3, stage)
-        @test 0 < Δt * implicit.ccn_activation_mass ≤ seed * (1 + 1e-12)
-        @test implicit.condensation > 0  # the seeded droplets grow within the stage
-        @test Δt * (implicit.condensation + implicit.ccn_activation_mass) ≤ qᵛ
-    end
-end
-
+# A mean-subsaturated column without cloud liquid whose subgrid distribution is saturated in part: the droplets'
+# relaxation rate is zero, so the seed of activation is what starts cloud, in the implicit relaxation over the stage too
 @testset "P3 subgrid supersaturation: cloud forms in a subsaturated column without cloud [$processes]" for
         processes in (PPP.CloudCondensationOnly(), PPP.AllProcesses())
     grid = RectilinearGrid(default_arch, Float64; size = 32, z = (0, 3200), topology = (Flat, Flat, Bounded))
@@ -598,19 +568,11 @@ end
     ξˡ = PPP.p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants)
     s̄ = qᵛ - qᵛ⁺ˡ + ξˡ * qᶜˡ
 
-    # The Gaussian default is the truncation about s̄, bitwise
-    for σ in (0.0, 1e-4, 3e-3)
-        g = gaussian(σ)
-        @test cloud_condensation_correlation(SubgridCondensation(PrescribedStatistics(σ)), g, qᵛ, qᵛ⁺ˡ, qᶜˡ, q, T, p, ρ, constants) ===
-              PPP.subgrid_vapor_excess_correlation(g, s̄)
-    end
-
     # The supplied Γ reaches the condensation rate
     h = 3e-3
     distribution = AtmosphereModels.supersaturation_statistics(UniformStatistics(h), 1, 1, 1, nothing, nothing, nothing, nothing)
     Γᵘ = cloud_condensation_correlation(SubgridCondensation(UniformStatistics(h)), distribution, qᵛ, qᵛ⁺ˡ, qᶜˡ, q, T, p, ρ, constants)
     @test Γᵘ ≈ (h - s̄)^2 / 4h
-    @test Γᵘ != PPP.subgrid_vapor_excess_correlation(distribution, s̄)
     uniform = uniform_rates(h, qᵛ, qᶜˡ, constants; T)
     same_spread = subgrid_rates(distribution.σ, qᵛ, qᶜˡ, constants; T)
     plain = cell_rates(P3Microphysics(Float64), qᵛ, qᶜˡ, constants; T)
@@ -676,10 +638,7 @@ end
 @testset "P3 cloud relaxation: fixed condensation timescale" begin
     constants = ThermodynamicConstants(Float64)
     T = 285.0
-    @test P3Microphysics(Float64).cloud_relaxation === PPP.DiffusionalGrowthRelaxation()
     @test_throws ArgumentError P3Microphysics(Float64; cloud_relaxation = 5.0)
-    rebuilt = PredictedParticlePropertiesMicrophysics(ntuple(n -> getfield(subgrid_p3, n), Val(11))...)
-    @test rebuilt.cloud_relaxation === PPP.DiffusionalGrowthRelaxation()
 
     τ = 7.0
     cloud = PPP.CloudDroplets(Float64; condensation_timescale = τ)

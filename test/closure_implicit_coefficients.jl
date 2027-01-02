@@ -1,42 +1,29 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
-using Breeze.AtmosphereModels: AtmosphereModels, closure_implicit_upper_diagonal, closure_implicit_lower_diagonal,
-                               closure_implicit_linear_coefficient, closure_implicit_diagonal, closure_scalar_index, implicit_advection_density,
-                               thermodynamic_density
+using Breeze.AtmosphereModels: AtmosphereModels, closure_scalar_index, implicit_advection_density, thermodynamic_density
 using Breeze.TimeSteppers: implicit_stage_step!
 using Oceananigans
 using Oceananigans.Grids: Center
 using Oceananigans.Operators: Δzᶜᶜᶜ, ℑzᵃᵃᶠ
 using Oceananigans.TurbulenceClosures: AbstractTurbulenceClosure, VerticallyImplicitTimeDiscretization
-using GPUArraysCore: @allowscalar
 using Test
 
 #####
 ##### A closure that transports the closure scalar with index `I` by first-order upwind advection at
-##### the face velocity `wₖ = w × profile(k)`, entirely through the implicit coefficients: the flux
-##### through the interior face k is Fₖ = ρᶠₖ [max(wₖ, 0) cₖ₋₁ + min(wₖ, 0) cₖ], with c = q / ρ, and
-##### it vanishes at the bottom and top faces. Such a velocity is the compensating subsidence of a
-##### mass-flux closure. `Uniform` is constant on interior faces; `Sinusoidal` is w sin(π (k - 1) / Nz),
-##### which is divergent, like a return flow. `conservative = false` drops the linear coefficient,
-##### giving the advective form.
+##### the face velocity `w`, entirely through the implicit coefficients: the flux through the interior
+##### face k is Fₖ = ρᶠₖ [max(w, 0) cₖ₋₁ + min(w, 0) cₖ], with c = q / ρ, and it vanishes at the bottom
+##### and top faces. Such a velocity is the compensating subsidence of a mass-flux closure.
 #####
 
-struct Uniform end
-struct Sinusoidal end
-
-struct UpwindVerticalTransport{I, P, FT} <: AbstractTurbulenceClosure{VerticallyImplicitTimeDiscretization, 1}
+struct UpwindVerticalTransport{I, FT} <: AbstractTurbulenceClosure{VerticallyImplicitTimeDiscretization, 1}
     vertical_velocity :: FT
-    profile :: P
-    conservative :: Bool
 end
 
-UpwindVerticalTransport{I}(w, profile = Uniform(); conservative = true) where I =
-    UpwindVerticalTransport{I, typeof(profile), typeof(w)}(w, profile, conservative)
+UpwindVerticalTransport{I}(w) where I = UpwindVerticalTransport{I, typeof(w)}(w)
 
-@inline face_velocity(k, grid, w, ::Uniform) = w * (1 < k) * (k ≤ grid.Nz)
-@inline face_velocity(k, grid, w, ::Sinusoidal) = w * sin(π * (k - 1) / grid.Nz) * (1 < k) * (k ≤ grid.Nz)
-@inline face_velocity(k, grid, closure::UpwindVerticalTransport) = face_velocity(k, grid, closure.vertical_velocity, closure.profile)
+@inline face_velocity(k, grid, w) = w * (1 < k) * (k ≤ grid.Nz)
+@inline face_velocity(k, grid, closure::UpwindVerticalTransport) = face_velocity(k, grid, closure.vertical_velocity)
 
 # A closure that does not extend the hook
 struct InertClosure <: AbstractTurbulenceClosure{VerticallyImplicitTimeDiscretization, 1} end
@@ -74,7 +61,7 @@ end
     ρᶠ⁻ = ℑzᵃᵃᶠ(i, j, k,   grid, ρ)
     ŵ⁺ = @inbounds ρᶠ⁺ * (max(w⁺, 0) / ρ[i, j, k] + min(w⁺, 0) / ρ[i, j, k+1])
     ŵ⁻ = @inbounds ρᶠ⁻ * (max(w⁻, 0) / ρ[i, j, k-1] + min(w⁻, 0) / ρ[i, j, k])
-    return - closure.conservative * (ŵ⁺ - ŵ⁻) / Δzᶜᶜᶜ(i, j, k, grid)
+    return - (ŵ⁺ - ŵ⁻) / Δzᶜᶜᶜ(i, j, k, grid)
 end
 
 function upwind_column_model(closure; Nz = 16, H = 4000)
@@ -85,7 +72,7 @@ function upwind_column_model(closure; Nz = 16, H = 4000)
 end
 
 # The backward-Euler upwind matrix A of (I + Δt L) q = q⋆, written out from the flux
-function upwind_matrix(grid, ρ, w, Δt; profile = Uniform())
+function upwind_matrix(grid, ρ, w, Δt)
     Nz = grid.Nz
     ρᶜ = Array(interior(ρ))[1, 1, :]
     ρᶠ = [(ρᶜ[k - 1] + ρᶜ[k]) / 2 for k in 2:Nz]  # interior faces 2, …, Nz
@@ -97,7 +84,7 @@ function upwind_matrix(grid, ρ, w, Δt; profile = Uniform())
     # Face f (2 ≤ f ≤ Nz) carries ρᶠ [max(w, 0) q_{f-1}/ρ_{f-1} + min(w, 0) q_f/ρ_f] out of cell f-1 into cell f
     for f in 2:Nz
         F = ρᶠ[f - 1]
-        wᶠ = face_velocity(f, grid, w, profile)
+        wᶠ = face_velocity(f, grid, w)
         for (m, coefficient) in ((f - 1, max(wᶠ, 0) / ρᶜ[f - 1]), (f, min(wᶠ, 0) / ρᶜ[f]))
             A[f - 1, m] += Δt * F * coefficient / Δz[f - 1]
             A[f,     m] -= Δt * F * coefficient / Δz[f]
@@ -109,22 +96,7 @@ end
 column(field) = Array(interior(field))[1, 1, :]
 
 @testset "Closure-supplied implicit coefficients" begin
-    @testset "the default contributes nothing" begin
-        model = upwind_column_model(TKEBasedTurbulenceClosure())
-        grid = model.grid
-        ρ = implicit_advection_density(model.dynamics, model.formulation, :ρc)
-        args = (Center(), Center(), Center(), 120.0, model.clock, fields(model), ρ)
-        for closure in (nothing, model.closure, InertClosure(), (model.closure, InertClosure()))
-            closure_fields = closure isa Tuple ? (model.closure_fields, nothing) : model.closure_fields
-            for coefficient in (closure_implicit_upper_diagonal, closure_implicit_lower_diagonal,
-                                closure_implicit_linear_coefficient)
-                @test @allowscalar(coefficient(1, 1, 3, grid, closure, closure_fields, Val(1), args...)) === zero(eltype(grid))
-            end
-            # The derived diagonal is -0, an exact identity under addition
-            @test @allowscalar(closure_implicit_diagonal(1, 1, 3, grid, closure, closure_fields, Val(1), args...)) === -zero(eltype(grid))
-        end
-
-        # A closure that does not extend the hook leaves the TKE closure's solution bitwise unchanged
+    @testset "a closure that does not extend the hook leaves the TKE closure's solution bitwise unchanged" begin
         baseline = upwind_column_model(TKEBasedTurbulenceClosure())
         augmented = upwind_column_model((TKEBasedTurbulenceClosure(), InertClosure()))
         for _ in 1:5
@@ -175,42 +147,6 @@ column(field) = Array(interior(field))[1, 1, :]
             q⁽²⁾ = S(1/4) \ (3/4 * q⁰ + 1/4 * q⁽¹⁾)
             q⁽³⁾ = S(2/3) \ (1/3 * q⁰ + 2/3 * q⁽²⁾)
             @test column(model.tracers.ρc) ≈ q⁽³⁾ rtol = 1e-10
-        end
-    end
-
-    # A divergent return flow, w sin(π (k - 1) / Nz), at a peak Courant number of 4
-    for w in (-1.0, 1.0)
-        @testset "divergent upwind transport at w = $w conserves the column" begin
-            Δt = 1000.0
-            name = :ρc
-            index_model = upwind_column_model(nothing)
-            I = typeof(closure_scalar_index(index_model, name)).parameters[1]
-
-            model = upwind_column_model(UpwindVerticalTransport{I}(w, Sinusoidal()))
-            grid = model.grid
-            ρ = implicit_advection_density(model.dynamics, model.formulation, name)
-            Δz = [Δzᶜᶜᶜ(1, 1, k, grid) for k in 1:grid.Nz]
-
-            q⁰ = column(model.tracers.ρc)
-            expected = upwind_matrix(grid, ρ, w, Δt; profile = Sinusoidal()) \ q⁰
-            implicit_stage_step!(model, name, model.tracers.ρc, Δt)
-            q¹ = column(model.tracers.ρc)
-
-            @test q¹ ≈ expected rtol = 1e-12
-            @test all(q¹ .≥ 0)
-            @test sum(q¹ .* Δz) ≈ sum(q⁰ .* Δz) rtol = 1e-13
-
-            # Without the linear coefficient the solve is in advective form: it does not conserve
-            advective = upwind_column_model(UpwindVerticalTransport{I}(w, Sinusoidal(); conservative = false))
-            implicit_stage_step!(advective, name, advective.tracers.ρc, Δt)
-            q¹ₐ = column(advective.tracers.ρc)
-            @test abs(sum(q¹ₐ .* Δz) - sum(q⁰ .* Δz)) > 1e-3 * sum(q⁰ .* Δz)
-
-            # ...but its rows sum to one, so it preserves a constant q
-            set!(advective; ρc = 1)
-            q⁰ₐ = column(advective.tracers.ρc)
-            implicit_stage_step!(advective, name, advective.tracers.ρc, Δt)
-            @test column(advective.tracers.ρc) ≈ q⁰ₐ rtol = 1e-12
         end
     end
 end

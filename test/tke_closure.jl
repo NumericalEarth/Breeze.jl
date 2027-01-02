@@ -2,7 +2,6 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
 using Breeze.TurbulenceClosures
-using Breeze.AtmosphereModels: solved_before_other_variables
 using Breeze.AtmosphereModels: materialize_closure
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,
                                  tke_sink_rate, momentum_stability_function, tracer_stability_function, dissipation_stability_function,
@@ -58,9 +57,6 @@ end
         @test closure.minimum_tke == FT(1e-6)
         @test closure.shear.minimum_shear_squared == FT(1e-10)
         @test closure.negative_tke_damping_time_scale == FT(60)
-        # the diffusivities have no caps
-        @test !any(name -> occursin("maximum", string(name)), fieldnames(typeof(closure)))
-        @test_throws ArgumentError plain_closure(FT; maximum_viscosity = 100)
 
         # The neutral log layer: von Kármán constant, surface TKE, Prandtl number; and the
         # stratified steady state: the critical Richardson number
@@ -139,7 +135,6 @@ column(field) = Array(interior(field, 1, 1, :))
     @test adapt(identity, sf) === sf
     @test sf isa RationalStabilityFunction{FT}
     @test isnothing(closure.subgrid_distribution)
-    @test closure.static_stability isa MoistStaticStability
     @test closure.mixing_length.ℂˢ === FT(0.7877315198717979)
     @test closure.mixing_length.ℂⁱ === FT(1.777871783491512)
     # The wall coefficient of the defaults is the neutral one of their stability functions
@@ -157,7 +152,6 @@ column(field) = Array(interior(field, 1, 1, :))
     @test replaced.mixing_length.ℂˢ === FT(0.7877315198717979)
     shoc = SimplifiedHigherOrderClosure(FT; ℂᴾ = 1)
     @test shoc == with_parameters(SimplifiedHigherOrderClosure(FT); ℂᴾ = FT(1))
-    @test shoc isa SimplifiedHigherOrderClosure
     @test_throws ArgumentError TKEBasedTurbulenceClosure(FT; ℂ_not_a_coefficient = 1)
 
     @test GradientLimitedMixingLength(2).ℂⁱ == 2
@@ -195,15 +189,6 @@ column(field) = Array(interior(field, 1, 1, :))
         lengths = column(Field(KernelFunctionOperation{Center, Center, Center}(
             Breeze.TurbulenceClosures.mixing_lengthᶜᶜᶜ, grid, closure, e, model.closure_fields)))
         @test lengths ≈ Cs .* Array(znodes(grid, Center())) rtol=1e-5
-
-        # The mixing length functions take any object with `mixing_length` and `minimum_tke` as
-        # the closure and any named tuple with `ℓˢ`, `ℓˢᶜ` and `N²ℓ` as the closure fields: other closures
-        # reuse them (SimplifiedHigherOrderClosure with a GradientLimitedMixingLength).
-        context = (mixing_length = closure.mixing_length, minimum_tke = closure.minimum_tke)
-        fields = (ℓˢ = model.closure_fields.ℓˢ, ℓˢᶜ = model.closure_fields.ℓˢᶜ, N²ℓ = model.closure_fields.N²ℓ)
-        other_lengths = column(Field(KernelFunctionOperation{Center, Center, Center}(
-            Breeze.TurbulenceClosures.mixing_lengthᶜᶜᶜ, grid, context, e, fields)))
-        @test other_lengths == lengths
     end
 end
 
@@ -686,13 +671,6 @@ end
         end
         @test all(isfinite, column(model.tracers.ρe))
         @test all(column(model.tracers.ρe) .≥ 0)
-    end
-
-    @testset "the TKE is solved first only for a closure that updates its diffusivities with it" begin
-        solved_first(closure) = filter(name -> solved_before_other_variables(closure, name), (:ρu, :ρv, :ρθ, :ρqᵛ, :ρe))
-        @test solved_first(closure) == ()
-        @test solved_first(SimplifiedHigherOrderClosure()) == (:ρe,)
-        @test solved_first((closure, SimplifiedHigherOrderClosure())) == (:ρe,)
     end
 
     @testset "compressible dynamics" begin

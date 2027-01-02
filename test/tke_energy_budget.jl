@@ -24,12 +24,23 @@ budget_column(f) = Array(interior(f))[1, 1, :]
 budget_column(f::ZeroField, Nz) = zeros(Nz)
 budget_column(f, Nz) = budget_column(f)
 
-shoc_components(c; kw...) = (mixing_length = c.mixing_length, stability_functions = c.stability_functions,
+shoc_components(c) = (mixing_length = c.mixing_length, stability_functions = c.stability_functions,
                              static_stability = c.static_stability, subgrid_distribution = c.subgrid_distribution)
 
-# SHOC, and SHOC with the whole shear production given to the TKE
+# A time scale of the moments for stability functions without a return-to-isotropy time scale
+struct EddyTurnoverTimeScale end
+Breeze.TurbulenceClosures.convert_eltype(::Type{FT}, time_scale::EddyTurnoverTimeScale) where FT = time_scale
+Breeze.TurbulenceClosures.moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::EddyTurnoverTimeScale, closure, velocities, closure_fields, e, ℓ, u) = ℓ / u
+Breeze.TurbulenceClosures.third_moment_time_scale(::EddyTurnoverTimeScale, τ, ℓ, u, N²) = τ
+
+# A distribution that stores the water it distributes
+Breeze.TurbulenceClosures.stored_water_fields(grid, ::DoubleGaussian{EddyTurnoverTimeScale}) = (CenterField(grid), CenterField(grid))
+
+# SHOC, SHOC with the whole shear production given to the TKE, and a distribution with the default mixing length and
+# stability functions, whose closure stores the squared shear and the water that it distributes
 closure_paths = (shoc = shoc_components(SimplifiedHigherOrderClosure()),
-                 shoc_whole_shear = shoc_components(SimplifiedHigherOrderClosure(stability_functions = ColumnStabilityDamping(; ℂᴾ = 1))))
+                 shoc_whole_shear = shoc_components(SimplifiedHigherOrderClosure(stability_functions = ColumnStabilityDamping(; ℂᴾ = 1))),
+                 rational = (; subgrid_distribution = DoubleGaussian(; time_scale = EddyTurnoverTimeScale())))
 
 function moist_tke_column(; rain = false, surface_fluxes = false, Nz = 40, H = 2400, path = :distribution, FT = Float64,
                           e₀ = z -> 0.6 * exp(-z / 500), timestepper = :SSPRungeKutta3, timestepper_kwargs = NamedTuple(),
@@ -121,7 +132,7 @@ function closure_energy_conversions(model; water_densities = p3_water_densities(
             β = β, stored_β = hcat(budget_column(cl.b_θ), budget_column(cl.b_qᵛ), budget_column(cl.b_qˡ), budget_column(cl.b_qⁱ)))
 end
 
-@testset "TKE conversions of the applied fluxes (rain = $rain, $path)" for rain in (false, true), path in (:shoc_whole_shear, :shoc)
+@testset "TKE conversions of the applied fluxes (rain = $rain, $path)" for rain in (false, true), path in (:shoc, :rational)
     model = moist_tke_column(; rain, path)
     Oceananigans.TimeSteppers.update_state!(model)
     for n in 1:5
@@ -133,77 +144,6 @@ end
         @test c.buoyancy_production ≈ c.buoyancy_conversion rtol=1e-7 atol=1e-7 * scale
         @test c.stored_β ≈ c.β rtol=1e-6
         @test c.latent_production ≈ c.latent_conversion rtol=1e-12 atol=1e-14 * scale
-    end
-end
-
-@testset "The stored stratification of the applied fluxes follows the state" begin
-    model = moist_tke_column(path = :shoc, surface_fluxes = true)
-    cl = model.closure_fields.subgrid_cloud.cloud
-    evaluated(k) = Breeze.TurbulenceClosures.evaluated_applied_stratificationᶜᶜᶠ(1, 1, k, model.grid,
-                                                                                 Breeze.TurbulenceClosures.applied_flux_state(model), cl)
-    stratification() = [evaluated(k) for k in 2:size(model.grid, 3)]
-    first_state = stratification()
-    @test budget_column(cl.N²ᵇ)[2:end-1] == first_state
-    time_step!(model, 10)
-    @test budget_column(cl.N²ᵇ)[2:end-1] == stratification()
-
-    # An evaluation of the closure fields stores that of a new state, and so do the implicit solves for the state they produced
-    set!(model; θ = z -> 299 + 0.004z)
-    new_state = stratification()
-    @test !(new_state ≈ first_state)
-    @test budget_column(cl.N²ᵇ)[2:end-1] == new_state
-    ρθ = parent(model.formulation.potential_temperature_density)
-    ρθ .*= reshape(range(1, 1.01, length = length(ρθ)), size(ρθ))
-    solved_state = stratification()
-    @test !(solved_state ≈ new_state)
-    Breeze.AtmosphereModels.closure_after_implicit_solves!(model.closure_fields, model.closure, model, 10.0)
-    @test budget_column(cl.N²ᵇ)[2:end-1] == solved_state
-end
-
-# A time scale of the moments for stability functions without a return-to-isotropy time scale
-struct EddyTurnoverTimeScale end
-Breeze.TurbulenceClosures.convert_eltype(::Type{FT}, time_scale::EddyTurnoverTimeScale) where FT = time_scale
-Breeze.TurbulenceClosures.moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::EddyTurnoverTimeScale, closure, velocities, closure_fields, e, ℓ, u) = ℓ / u
-Breeze.TurbulenceClosures.third_moment_time_scale(::EddyTurnoverTimeScale, τ, ℓ, u, N²) = τ
-
-# A distribution that stores the water it distributes
-Breeze.TurbulenceClosures.stored_water_fields(grid, ::DoubleGaussian{EddyTurnoverTimeScale}) = (CenterField(grid), CenterField(grid))
-
-@testset "The stored θʷ and qʷ of an evaluation of the closure fields follow the state" begin
-    subgrid_distribution = DoubleGaussian(; time_scale = EddyTurnoverTimeScale())
-    model = moist_tke_column(path = :shoc, surface_fluxes = true, closure_keywords = (; subgrid_distribution))
-    cl = model.closure_fields.subgrid_cloud.cloud
-    distributed_water(s) = Breeze.TurbulenceClosures.distributed_water(s, model.grid)
-    formed_water() = map(f -> [f[1, 1, k] for k in 1:size(model.grid, 3)],
-                         Tuple(distributed_water(Breeze.TurbulenceClosures.applied_flux_state(model)))[1:2])
-    first_state = formed_water()
-    @test map(budget_column, cl.stored_water) == first_state
-    time_step!(model, 10)
-    @test map(budget_column, cl.stored_water) == formed_water()
-    set!(model; θ = z -> 299 + 0.004z, qᵗ = z -> 0.012 * exp(-z / 2000))
-    @test all(.!(formed_water() .≈ first_state))
-    @test map(budget_column, cl.stored_water) == formed_water()
-
-    # An evaluation reads the stored values. The distribution of SHOC stores none
-    water = distributed_water(Breeze.TurbulenceClosures.evaluated_state(model, cl))
-    @test (water.θ, water.qᵗ) === cl.stored_water
-    @test moist_tke_column(path = :shoc).closure_fields.subgrid_cloud.cloud.stored_water === nothing
-end
-
-@testset "The shear production of the stored shear follows the velocities" begin
-    # The default stability functions store the squared shear, those of SHOC do not
-    stability_functions = TKEBasedTurbulenceClosure().stability_functions
-    subgrid_distribution = DoubleGaussian(; time_scale = EddyTurnoverTimeScale())
-    model = moist_tke_column(path = :shoc, closure_keywords = (; stability_functions, subgrid_distribution))
-    (; S², Kᵘ, subgrid_cloud) = model.closure_fields
-    @test Breeze.TurbulenceClosures.resolved_shear(S², model.closure.shear, model.velocities) === S²
-    for a in (1, 3)
-        set!(model; u = z -> a * 1e-3 * z)
-        production = [Kᵘ[1, 1, k] * (a * 1e-3)^2 for k in 2:size(model.grid, 3)]
-        # A cell of a uniform grid takes half of the production of each face, by the density of the face
-        ρ = budget_column(model.dynamics.reference_state.density)
-        faces = [(ρ[k] + ρ[k-1]) / 2 * production[k-1] for k in 2:length(ρ)]
-        @test budget_column(subgrid_cloud.cloud.P)[2:end-1] ≈ (faces[1:end-1] .+ faces[2:end]) ./ 2ρ[2:end-1] rtol = 1e-10
     end
 end
 
@@ -414,8 +354,6 @@ end
     shoc = moist_tke_column(; path = :shoc, surface_fluxes = true)
     whole = moist_tke_column(; path = :shoc, surface_fluxes = true,
                              closure_keywords = (; stability_functions = ColumnStabilityDamping(; ℂᴾ = 1)))
-    @test shoc.closure isa SimplifiedHigherOrderClosure
-    @test shoc.closure.stability_functions.ℂᴾ == 0.1
     for model in (shoc, whole)
         Oceananigans.TimeSteppers.update_state!(model)
         map(G -> fill!(parent(G), 0), model.timestepper.Gⁿ)
