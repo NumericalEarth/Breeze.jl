@@ -29,7 +29,7 @@ BlendedMixingLength(FT::DataType = Oceananigans.defaults.FloatType; kw...) =
 
 Adapt.@adapt_structure BlendedMixingLength
 
-convert_eltype(::Type{FT}, ml::BlendedMixingLength) where FT =
+TurbulenceClosures.convert_eltype(::Type{FT}, ml::BlendedMixingLength) where FT =
     map_scalars(scalar -> convert(FT, scalar), ml)
 
 Base.summary(ml::BlendedMixingLength{FT}) where FT = "BlendedMixingLength{$FT}"
@@ -69,10 +69,13 @@ end
     return ml.ℂˡ₄ * numerator / denominator
 end
 
-# The envelope holds only the asymptotic length ℓ∞ of the column
-length_envelope_fields(grid, ::BlendedMixingLength) = (Field{Center, Center, Nothing}(grid), nothing)
+# The stability of this mixing length is N² itself with a stratification that does not give the length its own
+TurbulenceClosures.length_stability_field(grid, ::BlendedMixingLength, ::Union{Nothing, MeanLiquidStratification}, N²) = N²
 
-@inline function fill_mixing_length!(ℓ, ℓˢ, i, j, grid, ml::BlendedMixingLength, closure, e, N²)
+# The envelope holds only the asymptotic length ℓ∞ of the column
+TurbulenceClosures.length_envelope_fields(grid, ::BlendedMixingLength) = (Field{Center, Center, Nothing}(grid), nothing)
+
+@inline function TurbulenceClosures.fill_mixing_length!(ℓ, ℓˢ, i, j, grid, ml::BlendedMixingLength, closure, e, N²)
     ℓ∞ = asymptotic_length(i, j, grid, ml, closure, e)
     for k in 1:size(grid, 3)+1
         u = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
@@ -83,7 +86,7 @@ length_envelope_fields(grid, ::BlendedMixingLength) = (Field{Center, Center, Not
     return nothing
 end
 
-@inline function mixing_lengthᶜᶜᶜ(i, j, k, grid, ml::BlendedMixingLength, closure, e, closure_fields)
+@inline function TurbulenceClosures.mixing_lengthᶜᶜᶜ(i, j, k, grid, ml::BlendedMixingLength, closure, e, closure_fields)
     u = turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)
     N² = ℑbzᵃᵃᶜ(i, j, k, grid, face_valueᶜᶜᶠ, closure_fields.N²)
     ℓ∞ = @inbounds closure_fields.ℓˢ[i, j, 1]

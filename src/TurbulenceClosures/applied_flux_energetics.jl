@@ -735,8 +735,10 @@ add_shear_production_heating!(Gⁿ, stability_functions, fields, closure_fields,
     @inbounds Gρθ[i, j, k] += ρ[i, j, k] * (1 - ℂᴾ) * cl.P[i, j, k] / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
 end
 
-function add_shear_production_heating!(Gⁿ, ::ColumnStabilityDamping, fields::SubgridCloudFields{<:AppliedFluxEnergetics},
-                                       closure_fields, closure, model)
+# For stability functions whose TKE keeps only a part ℂᴾ of the shear production
+launch_shear_production_heating!(Gⁿ, fields, closure, model) = nothing
+
+function launch_shear_production_heating!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, model)
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     launch!(grid.architecture, grid, :xyz, _add_shear_production_heating!, Gⁿ[name], grid, closure, fields.cloud,

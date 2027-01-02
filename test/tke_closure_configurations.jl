@@ -8,6 +8,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 using Breeze
 using Breeze.AtmosphereModels: PrescribedStatistics
 using Breeze.TurbulenceClosures
+using Breeze.TurbulenceClosures.SimplifiedHigherOrderClosures: shoc_distribution
 using CloudMicrophysics
 using GPUArraysCore: @allowscalar
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses, CloudCondensationOnly
@@ -114,8 +115,7 @@ function Breeze.TurbulenceClosures.compute_tke_transport_velocity!(fields, t::Un
 end
 
 @testset "TKE transport by a velocity of the distribution" begin
-    closure(w₀) = SimplifiedHigherOrderClosure(; subgrid_distribution = Breeze.TurbulenceClosures.shoc_distribution(Float64;
-                                                                                                         tke_transport = UniformTKETransport(w₀)))
+    closure(w₀) = SimplifiedHigherOrderClosure(; subgrid_distribution = shoc_distribution(Float64; tke_transport = UniformTKETransport(w₀)))
     function stepped(closure)
         grid = RectilinearGrid(default_arch; size = 16, z = (0, 1600), topology = (Flat, Flat, Bounded))
         model = AtmosphereModel(grid; closure, advection = nothing)
@@ -208,7 +208,7 @@ end
     function tendencies(w)
         closure = SimplifiedHigherOrderClosure(ExplicitTimeDiscretization();
                       stability_functions = ColumnStabilityDamping(; ℂᴾ = 1),
-                      subgrid_distribution = Breeze.TurbulenceClosures.shoc_distribution(Float64; tke_transport = UniformTKETransport(w)))
+                      subgrid_distribution = shoc_distribution(Float64; tke_transport = UniformTKETransport(w)))
         grid = RectilinearGrid(default_arch; size = 16, z = (0, 1600), topology = (Flat, Flat, Bounded))
         model = AtmosphereModel(grid; closure, advection = nothing)
         # Uniform θ and water: no stratification, so the TKE has no buoyancy conversion

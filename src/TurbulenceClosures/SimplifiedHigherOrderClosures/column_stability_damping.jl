@@ -34,7 +34,7 @@ ColumnStabilityDamping(FT::DataType = Oceananigans.defaults.FloatType; kw...) =
 
 Adapt.@adapt_structure ColumnStabilityDamping
 
-convert_eltype(::Type{FT}, damping::ColumnStabilityDamping) where FT =
+TurbulenceClosures.convert_eltype(::Type{FT}, damping::ColumnStabilityDamping) where FT =
     map_scalars(scalar -> convert(FT, scalar), damping)
 
 Base.summary(damping::ColumnStabilityDamping{FT}) where FT = "ColumnStabilityDamping{$FT}"
@@ -42,7 +42,7 @@ Base.summary(damping::ColumnStabilityDamping{FT}) where FT = "ColumnStabilityDam
 dissipation_summary(damping::ColumnStabilityDamping) = prettysummary(shoc_dissipation_coefficient(damping))
 dissipation_summary(::ColumnStabilityDamping{<:PerColumnCoefficient}) = "per column"
 
-function show_stability_function_lines(io::IO, damping::ColumnStabilityDamping, prefix)
+function TurbulenceClosures.show_stability_function_lines(io::IO, damping::ColumnStabilityDamping, prefix)
     print(io, prefix, "├── ℂᵘ: ", prettysummary(damping.ℂᵘ), ", ℂᶜ: ", prettysummary(damping.ℂᶜ), '\n',
               prefix, "├── ℂᵝ₁: ", prettysummary(damping.ℂᵝ₁), ", ℂᵝ₂: ", prettysummary(damping.ℂᵝ₂),
                       ", ℂᵝ₃: ", prettysummary(damping.ℂᵝ₃), ", ℂᵝ₄: ", prettysummary(damping.ℂᵝ₄), '\n',
@@ -58,12 +58,12 @@ end
 
 const ColumnStabilityDampingClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:ColumnStabilityDamping}
 
-@inline shear_production_fraction(damping::ColumnStabilityDamping) = damping.ℂᴾ
+@inline TurbulenceClosures.shear_production_fraction(damping::ColumnStabilityDamping) = damping.ℂᴾ
 
-@inline dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::ColumnStabilityDampingClosure, args...) =
+@inline TurbulenceClosures.dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::ColumnStabilityDampingClosure, args...) =
     shoc_dissipation_coefficient(closure.stability_functions)
 
-@inline dissipation_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ColumnStabilityDampingClosure, args...) =
+@inline TurbulenceClosures.dissipation_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ColumnStabilityDampingClosure, args...) =
     shoc_dissipation_coefficient(closure.stability_functions)
 
 @inline function isotropy_ratio(damping::ColumnStabilityDamping, λ, ℓ, u, N²)
@@ -84,7 +84,7 @@ end
     return isotropy_ratio(closure.stability_functions, λ, ℓ, u, N²)
 end
 
-@inline function diffusivity_stability_functionsᶜᶜᶠ(i, j, k, grid, closure::ColumnStabilityDampingClosure,
+@inline function TurbulenceClosures.diffusivity_stability_functionsᶜᶜᶠ(i, j, k, grid, closure::ColumnStabilityDampingClosure,
                                                                        velocities, e, closure_fields)
     ℓ = @inbounds closure_fields.ℓᵐ[i, j, k]
     u = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)
@@ -93,24 +93,28 @@ end
     return damping.ℂᵘ * s, damping.ℂᶜ * s, damping.ℂᶜ * s
 end
 
-@inline return_to_isotropy_time_scaleᶜᶜᶠ(i, j, k, grid, ::ColumnStabilityDamping, closure, closure_fields, ℓ, u) =
+@inline TurbulenceClosures.return_to_isotropy_time_scaleᶜᶜᶠ(i, j, k, grid, ::ColumnStabilityDamping, closure, closure_fields, ℓ, u) =
     isotropy_ratioᶜᶜᶠ(i, j, k, grid, closure, closure_fields, ℓ, u) * ℓ / u
 
+# What the shear gives and the TKE does not keep, 1 - ℂᴾ, heats the air
+TurbulenceClosures.add_shear_production_heating!(Gⁿ, ::ColumnStabilityDamping, fields, closure_fields, closure, model) =
+    launch_shear_production_heating!(Gⁿ, fields, closure, model)
+
 # The dissipation coefficient does not depend on the shear, and the TKE diffuses with the diffusivity of the scalars
-shear_squared_field(grid, ::ColumnStabilityDamping) = nothing
-tke_diffusivity_field(grid, ::ColumnStabilityDamping, Kᶜ, bcs) =
+TurbulenceClosures.shear_squared_field(grid, ::ColumnStabilityDamping) = nothing
+TurbulenceClosures.tke_diffusivity_field(grid, ::ColumnStabilityDamping, Kᶜ, bcs) =
     bcs.Kᵉ === bcs.Kᶜ ? Kᶜ : ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
 
 # With equal coefficients the diffusivity of momentum is that of the scalars, for a single closure whose Kᵘ takes no
 # boundary conditions of its own
-momentum_diffusivity_field(grid, closure::ColumnStabilityDampingClosure, Kᶜ, bcs) =
+TurbulenceClosures.momentum_diffusivity_field(grid, closure::ColumnStabilityDampingClosure, Kᶜ, bcs) =
     closure.stability_functions.ℂᵘ == closure.stability_functions.ℂᶜ && bcs.Kᵘ === bcs.Kᶜ ? Kᶜ : ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
 
 #####
 ##### The stability damping of the column
 #####
 
-column_stability_field(grid, ::ColumnStabilityDamping) = Field{Center, Center, Nothing}(grid)
+TurbulenceClosures.column_stability_field(grid, ::ColumnStabilityDamping) = Field{Center, Center, Nothing}(grid)
 
 @inline function lower_troposphere_weight(p, pᴵ)
     r = pᴵ / p
@@ -144,8 +148,8 @@ end
     @inbounds λ[i, j, 1] = column_stability_damping(damping, integral / g)
 end
 
-function compute_column_stability!(::ColumnStabilityDamping, λ, grid, closure, N², model; parameters = :xyz)
-    pressure = AtmosphereModels.dynamics_pressure(model.dynamics)
+function TurbulenceClosures.compute_column_stability!(::ColumnStabilityDamping, λ, grid, closure, N², model; parameters = :xyz)
+    pressure = dynamics_pressure(model.dynamics)
     g = model.thermodynamic_constants.gravitational_acceleration
     launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_column_stability_damping!, λ, grid, closure, N², pressure, g)
     return nothing

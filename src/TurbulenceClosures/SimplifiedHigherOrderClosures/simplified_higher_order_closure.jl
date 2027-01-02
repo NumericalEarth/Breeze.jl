@@ -51,11 +51,7 @@ end
 SimplifiedHigherOrderClosure(FT::DataType; kw...) =
     SimplifiedHigherOrderClosure(VerticallyImplicitTimeDiscretization(), FT; kw...)
 
-validate_moment_time_scale(::ColumnStabilityDamping, ::ReturnToIsotropyTimeScale) = nothing
-validate_moment_time_scale(stability_functions, ::ReturnToIsotropyTimeScale) =
-    throw(ArgumentError("ReturnToIsotropyTimeScale takes the time scale of the moments from the stability functions, " *
-                        "which $(summary(stability_functions)) do not have; use " *
-                        "Breeze.TurbulenceClosures.ColumnStabilityDamping or another time scale."))
+TurbulenceClosures.validate_moment_time_scale(::ColumnStabilityDamping, ::ReturnToIsotropyTimeScale) = nothing
 
 function Base.summary(closure::SimplifiedHigherOrderClosure)
     TD = nameof(typeof(time_discretization(closure)))

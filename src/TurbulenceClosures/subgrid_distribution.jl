@@ -19,6 +19,10 @@ Base.summary(::ReturnToIsotropyTimeScale) = "ReturnToIsotropyTimeScale()"
 Base.show(io::IO, ts::ReturnToIsotropyTimeScale) = print(io, summary(ts))
 
 validate_moment_time_scale(stability_functions, time_scale) = nothing
+validate_moment_time_scale(stability_functions, ::ReturnToIsotropyTimeScale) =
+    throw(ArgumentError("ReturnToIsotropyTimeScale takes the time scale of the moments from the stability functions, " *
+                        "which $(summary(stability_functions)) do not have; use " *
+                        "Breeze.TurbulenceClosures.ColumnStabilityDamping or another time scale."))
 
 @inline moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::ReturnToIsotropyTimeScale, closure, velocities, closure_fields, e, ℓ, u) =
     return_to_isotropy_time_scaleᶜᶜᶠ(i, j, k, grid, closure.stability_functions, closure, closure_fields, ℓ, u)
@@ -239,9 +243,6 @@ function applied_flux_conversion_fields(grid, ::AppliedFluxEnergetics, microphys
     return merge(centers, surface, (b_qⁱ = ice_center_field(grid, microphysics, ZeroField), ΔN²ᴸ = ZFaceField(grid), N²ᵇ = ZFaceField(grid),
                            stage_time_step = Oceananigans.Fields.Field{Nothing, Nothing, Nothing}(grid)))
 end
-
-# The stability of the mixing length is N² itself with these, which do not give it its own
-length_stability_field(grid, ::BlendedMixingLength, ::Union{Nothing, MeanLiquidStratification}, N²) = N²
 
 # The fields of the latent correction particular to its stratification and the microphysics. `MeanLiquidStratification` reads
 # the condensate flux fraction aʷᶜ of the cells

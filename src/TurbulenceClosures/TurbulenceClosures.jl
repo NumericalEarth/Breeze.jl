@@ -37,7 +37,7 @@ using Oceananigans.Architectures: on_architecture, ReactantState, child_architec
 using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, fill_halo_regions!
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: Field, CenterField, XFaceField, YFaceField, ZFaceField, OneField, ZeroField
-using Oceananigans.Grids: AbstractGrid, BoundarySide, Center, Face, Flat, TwoSided, inactive_cell, topology
+using Oceananigans.Grids: BoundarySide, Center, Face, TwoSided, inactive_cell, topology
 
 using Oceananigans.Operators:
     # Face-centered difference operators with area metrics
@@ -54,8 +54,8 @@ using Oceananigans.Operators:
     ℑxyᶠᶠᵃ, ℑxzᶠᵃᶠ, ℑyzᵃᶠᶠ, ℑxzᶠᵃᶠ,
     # Vertical derivative at faces, for the static stability
     ∂zᶜᶜᶠ,
-    # Cell spacings
-    Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δzᶜᶜᶜ
+    # Cell height, for the mixing-length sweeps
+    Δzᶜᶜᶜ
 
 using Oceananigans.TurbulenceClosures:
     AbstractTurbulenceClosure,
@@ -234,17 +234,18 @@ include("richardson_number_stability_functions.jl")
 include("closure_parameters.jl")
 include("clipping.jl")
 include("column_utilities.jl")
-include("SHOC/mixing_lengths.jl")
-include("SHOC/turbulence_time_scales.jl")
 include("second_moments.jl")
-include("SHOC/third_moments.jl")
+include("third_moments.jl")
 include("third_moment_limiters.jl")
 include("pdf_saturation.jl")
-include("SHOC/assumed_pdfs.jl")
+include("assumed_pdfs.jl")
 
 include("subgrid_distribution.jl")
 include("tke_transport.jl")
 include("applied_flux_energetics.jl")
-include("SHOC/simplified_higher_order_closure.jl")
+
+# The configurations and components of one closure
+include("SimplifiedHigherOrderClosures/SimplifiedHigherOrderClosures.jl")
+using .SimplifiedHigherOrderClosures
 
 end # module TurbulenceClosures
