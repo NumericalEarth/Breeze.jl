@@ -223,4 +223,11 @@ end
              closure -> column_model(FT; closure, timestepper=:MultirateInfinitesimalStep), 10))
         test_bitwise_restart(() -> build(SimplifiedHigherOrderClosure(FT)); Δt=step)
     end
+
+    @testset "single-column multirate infinitesimal step, checkpoint without the time step" begin
+        timestepper = column_model(FT; timestepper=:MultirateInfinitesimalStep).timestepper
+        outer_Δt = timestepper.stage[].outer_Δt
+        Oceananigans.restore_prognostic_state!(timestepper, (; substepper=nothing))
+        @test timestepper.stage[].outer_Δt == outer_Δt
+    end
 end

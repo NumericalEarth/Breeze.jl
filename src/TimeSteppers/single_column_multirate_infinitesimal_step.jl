@@ -27,7 +27,7 @@ Oceananigans.prognostic_state(ts::SubstepperFreeMultirateStep) = (; outer_Δt = 
 Oceananigans.restore_prognostic_state!(ts::SubstepperFreeMultirateStep, ::Nothing) = ts
 
 function Oceananigans.restore_prognostic_state!(ts::SubstepperFreeMultirateStep, from)
-    set_multirate_stage!(ts, 1, from.outer_Δt)
+    set_multirate_stage!(ts, 1, get(from, :outer_Δt, ts.stage[].outer_Δt))
     return ts
 end
 
