@@ -569,8 +569,8 @@ hill_grid(; N = 16, h₀ = 800) = begin
 end
 
 # One forward-Euler step of continuity and of ρu, with the column solve, for a uniform u over a hill
-function uniform_flow_over_hill(scheme; Δt = 300.0)
-    grid = hill_grid()
+function uniform_flow_over_hill(scheme; N = 16, Δt = 500.0)
+    grid = hill_grid(; N)
     model = compressible(grid, scheme)
     td = model.advection.momentum.time_discretization
     td isa AdaptiveVerticallyImplicitDiscretization && (td.Δt[] = Δt)
@@ -583,7 +583,13 @@ function uniform_flow_over_hill(scheme; Δt = 300.0)
         ρu[i, 1, k] = 10 * ℑxᶠᵃᵃ(i, 1, k, grid, ρ)
     end
     fill!(parent(ρv), 0); fill!(parent(ρw), 0)
-    fill_halo_regions!(ρu)
+    # Extend the kinematic bottom momentum smoothly to zero at the lid.
+    args = Oceananigans.Models.boundary_condition_args(model)
+    fill_halo_regions!(model.momentum, args...)
+    for k in 2:N, i in 1:N
+        ρw[i, 1, k] = ρw[i, 1, 1] * cospi((k - 1) / (2N))^8
+    end
+    fill_halo_regions!(model.momentum, args...)
     Breeze.CompressibleEquations.compute_contravariant_velocity!(model)
     momentum = AM.advecting_momentum(model)
     w̃ = model.dynamics.contravariant_vertical_velocity
@@ -600,19 +606,38 @@ function uniform_flow_over_hill(scheme; Δt = 300.0)
     td isa AdaptiveVerticallyImplicitDiscretization &&
         implicit_step!(m, model.timestepper.implicit_solver, nothing, nothing, nothing, model.clock, (;), Δt,
                        AM.implicit_step_scheme(model.advection.momentum, ρ⁺), (; w = w̃), ρ)
-    error = maximum(abs(m[i, 1, k] / ℑxᶠᵃᵃ(i, 1, k, grid, ρ⁺) - 10) for i in 1:grid.Nx, k in 1:grid.Nz)
-    courant = maximum(abs, interior(w̃)) * Δt / (terrain_H / grid.Nz)
-    return error, courant
+    @test all(iszero, @view interior(w̃)[:, :, 1])
+    @test minimum(interior(ρ⁺)) > 0
+    cross = Breeze.Advection.transport_scheme(model.advection.momentum)
+    split = [1 - Breeze.Advection.sᶠᶜᶠ(i, 1, k, grid, td, cross, w̃) for i in 1:N, k in 2:N]
+    velocity = [m[i, 1, k] / ℑxᶠᵃᵃ(i, 1, k, grid, ρ⁺) for i in 1:N, k in 1:N]
+    courant = maximum(abs, interior(w̃)) * Δt / (terrain_H / N)
+    return (; velocity, courant, split, error = maximum(abs, velocity .- 10))
 end
 
 @testset "uniform flow over terrain with the split active" begin
     for constructor in (MomentumCoupledVelocityVectorInvariant, MomentumCoupledVelocityWENOVectorInvariant)
-        explicit, _ = uniform_flow_over_hill(constructor())
-        split, courant = uniform_flow_over_hill(constructor(time_discretization = adaptive(Float64)))
-        println("uniform flow over terrain, $constructor: max |u - 10| explicit ", explicit, " split ", split,
-                ", largest vertical Courant number ", courant)
-        @test courant > 1
-        @test split < 2explicit + 1e-11
+        explicit = uniform_flow_over_hill(constructor())
+        split = uniform_flow_over_hill(constructor(time_discretization = adaptive(Float64)))
+        @test split.courant > 1
+        @test maximum(split.split) > 0
+        @test split.error < 2explicit.error + 1e-11
+    end
+end
+
+@testset "terrain momentum split at horizontal Courant number $cfl" for cfl in (1, 2)
+    N = 32
+    Δt = cfl * terrain_L / (10N)
+    scheme = MomentumCoupledVelocityWENOVectorInvariant
+    explicit = uniform_flow_over_hill(scheme(cross_scheme = Centered(order = 2)); N, Δt)
+    implicit = uniform_flow_over_hill(scheme(cross_scheme = Centered(order = 2),
+                                             time_discretization = adaptive(Float64)); N, Δt)
+    if cfl == 1
+        @test all(iszero, implicit.split)
+        @test implicit.velocity == explicit.velocity
+    else
+        @test 0 < maximum(implicit.split) < 1
+        @test 0 < maximum(abs, implicit.velocity - explicit.velocity) < 1e-5
     end
 end
 
