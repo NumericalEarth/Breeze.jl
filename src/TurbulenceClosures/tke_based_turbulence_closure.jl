@@ -570,16 +570,17 @@ function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...
     return nothing
 end
 
-# Oceananigans' `build_closure_fields` does not pass the microphysics, so the closure stores the statistics that any
-# scheme could read
+# Oceananigans' `build_closure_fields` passes neither the microphysics nor the time stepper, so the closure stores the
+# statistics that any scheme could read, and nothing of the stages
 struct UnknownMicrophysics end
 AtmosphereModels.has_subgrid_condensation(::UnknownMicrophysics) = true
 AtmosphereModels.moisture_prognostic_name(::UnknownMicrophysics) = :ρqᵛ
 
 Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure) =
-    AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure, UnknownMicrophysics())
+    AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure, UnknownMicrophysics(), 0)
 
-function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure, microphysics)
+function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure,
+                                                          microphysics, stages)
     validate_closure_grid(grid, closure)
     face_bcs = FieldBoundaryConditions(grid, (Center(), Center(), Face()))
     default_bcs = (Kᵘ = face_bcs, Kᶜ = face_bcs, Kᵉ = face_bcs)
@@ -600,7 +601,7 @@ function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_na
                                       for name in tracer_names)
     implicit_linear_coefficients = NamedTuple(name => name === TKE_NAME ? Lᵉ : ZeroField() for name in tracer_names)
     subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names,
-                                               microphysics)
+                                               microphysics, AtmosphereModels.uses_earlier_stages(closure) ? stages : 0)
 
     column_stability = column_stability_field(grid, closure_stability_functions(closure))
 

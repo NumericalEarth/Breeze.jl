@@ -345,6 +345,7 @@ function AtmosphereModel(grid;
                                               cache_advecting_state = advection_needs_solver,
                                               moisture_forcing_names = moisture_forcing_names(microphysics),
                                               microphysical_names = prognostic_field_names(microphysics),
+                                              unroll_stages = uses_earlier_stages(closure),
                                               timestepper_kwargs...)
     else
         timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
@@ -376,10 +377,8 @@ function AtmosphereModel(grid;
     # `materialize_closure` (extended in `SingleColumnMode`) maps over the array and moves it to the
     # grid architecture; a scalar closure just gets `with_tracers`.
     closure = materialize_closure(closure, scalar_names, arch)
-    closure_fields = build_atmosphere_closure_fields(grid, clock, scalar_names, regularized_boundary_conditions, closure, microphysics)
-
-    # What the closure keeps from stage to stage of a time stepper that recombines its stages.
-    timestepper = materialize_closure_stage_storage(timestepper, closure_fields, closure, grid)
+    closure_fields = build_atmosphere_closure_fields(grid, clock, scalar_names, regularized_boundary_conditions, closure,
+                                                     microphysics, stage_count(timestepper))
 
     model = AtmosphereModel(arch,
                             grid,

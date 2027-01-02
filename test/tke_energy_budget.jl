@@ -289,7 +289,7 @@ end
     s = length(d)
     ω = multirate_step_weights(tableau)
     @test sum(ω .* d) ≈ 1
-    storage = model.timestepper.closure_storage
+    stored = model.closure_fields.subgrid_cloud.stages
     ρ = Float64.(budget_column(model.dynamics.reference_state.density))
     Δzᶜ = diff(znodes(model.grid, Face()))
     KE(ρu, ρv) = sum(Δzᶜ .* (ρu .^ 2 .+ ρv .^ 2) ./ (2ρ))
@@ -305,7 +305,7 @@ end
         recorder = StageRecorder(model -> begin
             i = length(stages) + 1
             budget = stage_energy_budget(model, d[i] * Δt; ρe = budget_column(model.tracers.ρe) .* budget_column(model.dynamics.reference_state.density))
-            exchange = d[i] * Δt * sum(ρ .* Δzᶜ .* column(storage.recombined_exchange))
+            exchange = d[i] * Δt * sum(ρ .* Δzᶜ .* column(stored.recombined_exchange))
             push!(stages, merge(budget, (; exchange)))
             push!(states, (ρu = column(model.momentum.ρu), ρv = column(model.momentum.ρv)))
         end)
@@ -412,13 +412,13 @@ step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], �
 @testset "TKE energy budget per stage of the compressible $timestepper (TKE solved first)" for
         timestepper in (:MultirateInfinitesimalStep, :AcousticRungeKutta3)
     model = compressible_moist_tke_column(; timestepper)
-    @test Breeze.AtmosphereModels.closure_prognostics_solved_first(model)
-    @test Breeze.TurbulenceClosures.tke_solved_first(model.closure_fields.subgrid_cloud, model.closure, model)
     Δt = 2
     (; d, β) = step_tableau(model.timestepper)
     s = length(d)
-    storage = Breeze.AtmosphereModels.closure_stage_storage(model.timestepper)
-    @test !isnothing(storage)
+    # The stages of `AcousticRungeKutta3` read nothing of each other
+    stored = model.closure_fields.subgrid_cloud.stages
+    earlier_stages = model.timestepper isa MultirateInfinitesimalStep ? s - 1 : 0
+    @test length(stored.exchange) == length(stored.momentum) == earlier_stages
     Δzᶜ = diff(znodes(model.grid, Face()))
     density() = budget_column(Breeze.AtmosphereModels.total_density(model.dynamics))
     time_step!(model, Δt) # the first step's preparation runs `update_state!` once more
@@ -429,7 +429,7 @@ step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], �
             i = length(stages) + 1
             # At the callsite the scalars are specific (as in the single-column multirate test): ρe = e ρ
             b = stage_energy_budget(model, d[i] * Δt; ρe = budget_column(model.tracers.ρe) .* density(), ρ)
-            exchange = d[i] * Δt * sum(ρ .* Δzᶜ .* budget_column(storage.recombined_exchange))
+            exchange = d[i] * Δt * sum(ρ .* Δzᶜ .* budget_column(stored.recombined_exchange))
             push!(stages, merge(b, (; exchange)))
             ρ = density()
         end)
@@ -449,6 +449,13 @@ step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], �
             @test b.exchange ≈ recombined rtol=1e-8 atol=1e-13 * sscale
         end
     end
+end
+
+@testset "Closure fields built without a number of stages store none" begin
+    grid = RectilinearGrid(default_arch; size=4, z=(0, 400), topology=(Flat, Flat, Bounded))
+    fields = Oceananigans.TurbulenceClosures.build_closure_fields(grid, Clock(grid), (:ρqᵛ, :ρe), (;), SimplifiedHigherOrderClosure())
+    @test isnothing(fields.subgrid_cloud.stages)
+    @test_throws ArgumentError Breeze.TurbulenceClosures.stored_stages(fields)
 end
 
 #####

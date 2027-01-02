@@ -180,19 +180,20 @@ compute_tke_budget!(fields, distribution, closure_fields, closure, model, tracer
 ##### Fields
 #####
 
-struct SubgridCloudFields{BF, M, C, P, B}
+struct SubgridCloudFields{BF, M, C, P, B, S}
     energetics :: BF
     moments :: M
     cloud :: C
     presolve :: P # every closure scalar and the momentum just before their implicit solves, with the stage energy budget; else empty
     budget :: B   # the terms of the stage energy budget (`stage_energy_budget`), or `nothing`
+    stages :: S   # what the energy budget keeps from stage to stage of a time step (`stored_stage_fields`), or `nothing`
 end
 
 @regional SubgridCloudFields
 
 Adapt.adapt_structure(to, f::SubgridCloudFields) =
     SubgridCloudFields(f.energetics, adapt_each(to, f.moments), adapt_each(to, f.cloud),
-                       adapt(to, f.presolve), adapt(to, f.budget))
+                       adapt(to, f.presolve), adapt(to, f.budget), nothing) # kernels take what they read of `stages` as arguments
 
 # `adapt` of a NamedTuple allocates on the host for more than 32 entries, in every launch of a kernel; this does not
 @generated adapt_each(to, fields::NamedTuple{names}) where names =
@@ -201,9 +202,9 @@ Adapt.adapt_structure(to, f::SubgridCloudFields) =
 # Enable extra stage diagnostics during model construction.
 const stage_energy_budget = ScopedValue(false)
 
-build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names, microphysics) = nothing
+build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names, microphysics, stages) = nothing
 
-function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer_names, microphysics)
+function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer_names, microphysics, stages)
     energetics = AppliedFluxEnergetics()
     stratification = latent_stratification(static_stability)
     subgrid_condensation = AtmosphereModels.has_subgrid_condensation(microphysics)
@@ -225,7 +226,16 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
     budgeted = stage_energy_budget[]
     presolve = budgeted ? build_presolve_fields(grid, energetics, tracer_names) : NamedTuple()
     budget = budgeted ? stage_energy_budget_fields(grid, energetics) : nothing
-    return SubgridCloudFields(energetics, moments, cloud, presolve, budget)
+    return SubgridCloudFields(energetics, moments, cloud, presolve, budget, stored_stage_fields(grid, stages))
+end
+
+# The exchange of energy with the resolved flow that the tendencies of each stage but the last were built with, its
+# combination in the current stage, and the momentum of the states after the first
+function stored_stage_fields(grid, stages)
+    stages == 0 && return nothing
+    exchange = ntuple(_ -> CenterField(grid), stages - 1)
+    momentum = ntuple(_ -> (ρu = XFaceField(grid), ρv = YFaceField(grid)), stages - 1)
+    return (; exchange, recombined_exchange = CenterField(grid), momentum)
 end
 
 # Only the readers of a field decide whether it exists: the type of the stratification of the latent correction and the

@@ -4,8 +4,6 @@ using Breeze.SingleColumnMode: SingleColumnGrid
 const SingleColumnMultirateModel =
     AtmosphereModel{<:AnelasticDynamics, <:Any, <:Any, <:MultirateInfinitesimalStep, <:SingleColumnGrid}
 
-AtmosphereModels.closure_prognostics_solved_first(::SingleColumnMultirateModel) = true
-
 function multirate_substepper(grid, ::AnelasticDynamics, prognostic_fields; kw...)
     grid isa SingleColumnGrid ||
         throw(ArgumentError("MultirateInfinitesimalStep supports AnelasticDynamics only on a single-column grid, " *
@@ -49,7 +47,7 @@ function single_column_multirate_stage!(model, Δt, dᵢ)
 
     compute_flux_bc_tendencies!(model)
     compute_closure_tendencies!(model)
-    closure_before_stage_recombination!(ts, model, kernel_Δt)
+    closure_before_acoustic_stage!(ts, model, kernel_Δt)
     assemble_single_column_stage_forcing!(ts, model, Δt)
 
     U⁰ = stage_start_state(ts, model)

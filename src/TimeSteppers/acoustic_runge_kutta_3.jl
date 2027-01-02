@@ -16,7 +16,7 @@ using Oceananigans.TimeSteppers:
 using Oceananigans.TurbulenceClosures: step_closure_prognostics!
 
 using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, SlowDynamics, microphysics_model_update!,
-                                compute_closure_tendencies!, continuity_density, thermodynamic_density, SingleStateRecombination
+                                compute_closure_tendencies!, continuity_density, thermodynamic_density, StepStartCombination
 
 using Breeze.CompressibleEquations:
     CompressibleEquations,
@@ -73,10 +73,8 @@ Fields
 - `scalar_tendencies`: when the moisture and tracer tendencies are built,
   `PreLoopScalarTendencies` (between stages, the default) or
   `PostLoopScalarTendencies` (after each stage's own acoustic loop).
-- `closure_storage`: what a turbulence closure keeps from stage to stage for its energy budget
-  (see `StageRecombination`); `nothing` otherwise.
 """
-struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CS} <: AcousticTimeStepper
+struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST} <: AcousticTimeStepper
     β₁ :: FT
     β₂ :: FT
     β₃ :: FT
@@ -86,7 +84,6 @@ struct AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, CS} <: AcousticTimeStepper
     substepper :: AS
     rounding :: R
     scalar_tendencies :: ST
-    closure_storage :: CS
 end
 
 """
@@ -121,7 +118,8 @@ function AcousticRungeKutta3(grid, prognostic_fields;
                              rounding = RoundToNearest(),
                              post_loop_scalar_tendencies = false,
                              moisture_forcing_names = nothing,
-                             microphysical_names = ()) where {TI, TG, U0}
+                             microphysical_names = (),
+                             unroll_stages = false) where {TI, TG, U0} # accepted for TimeStepper-call uniformity; unused
 
     FT = eltype(grid)
     rounding = materialize_rounding(rounding, grid.architecture)
@@ -140,32 +138,17 @@ function AcousticRungeKutta3(grid, prognostic_fields;
     substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
     AS = typeof(substepper)
 
-    return AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST, Nothing}(β₁, β₂, β₃, U⁰, Gⁿ,
-                                                                   implicit_solver, substepper, rounding,
-                                                                   scalar_tendencies, nothing)
+    return AcousticRungeKutta3{FT, U0, TG, TI, AS, R, ST}(β₁, β₂, β₃, U⁰, Gⁿ, implicit_solver, substepper, rounding,
+                                                          scalar_tendencies)
 end
 
-# Every Wicker–Skamarock stage starts from Uⁿ: as a multirate infinitesimal step, stage i recombines
-# the state Uⁿ alone and the slow tendency of the stage before it alone, Yᵢ = Uⁿ + βᵢ Δt S(Yᵢ₋₁).
-# Nothing is kept from stage to stage, so the storage is that of a single stage.
-function AtmosphereModels.materialize_closure_stage_storage(ts::AcousticRungeKutta3, closure_fields, closure, grid)
-    storage = build_closure_stage_storage(closure_fields, closure, grid, 1)
-    return AcousticRungeKutta3(ts.β₁, ts.β₂, ts.β₃, ts.U⁰, ts.Gⁿ, ts.implicit_solver, ts.substepper, ts.rounding,
-                               ts.scalar_tendencies, storage)
-end
+# Every stage starts from Uⁿ and takes the tendencies of the stage before it alone: a component keeps what one stage needs.
+AtmosphereModels.stage_count(::AcousticRungeKutta3) = 1
 
-AtmosphereModels.closure_stage_storage(ts::AcousticRungeKutta3) = ts.closure_storage
-
-# Before the stage's forcing is assembled, with the momentum of the state the stage starts from in the
-# prognostic fields and the closure's conversions those of that state (see `closure_before_stage_combination!`).
-# Every stage starts from Uⁿ alone, so the recombination does not depend on the stage, which Reactant traces.
+# Before the stage's forcing is assembled, with the state that gave the tendencies in the prognostic fields. The
+# combination does not depend on the stage, which Reactant traces.
 closure_before_acoustic_stage!(ts::AcousticRungeKutta3, model, Δt_stage) =
-    closure_before_stage_combination!(model.closure_fields, model.closure, model, Δt_stage,
-                                      SingleStateRecombination(ts.closure_storage))
-
-# The stage solves the closure's prognostics first, then momentum and the scalars, the thermodynamic variable
-# last (`acoustic_stage_implicit_solves!`), as every time stepper does
-AtmosphereModels.closure_prognostics_solved_first(::AtmosphereModel{<:CompressibleDynamics, <:Any, <:Any, <:AcousticTimeStepper}) = true
+    closure_before_stage_combination!(model.closure_fields, model.closure, model, Δt_stage, StepStartCombination())
 
 @regional AcousticRungeKutta3
 

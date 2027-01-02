@@ -75,7 +75,7 @@ using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.Utils: Utils, @apply_regionally, KernelParameters, launch!, prettysummary
 
 using Breeze.Utils: @regional
-using ..AtmosphereModels: AtmosphereModels
+using ..AtmosphereModels: AtmosphereModels, StageRecombination, StepStartCombination, ConvexCombination
 using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, DefaultGustiness, TKEGustiness
 
 using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractions, dynamics_pressure, standard_pressure, total_density,

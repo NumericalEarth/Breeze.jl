@@ -729,80 +729,83 @@ compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model)
 ##### Closure work around the vertically implicit solves of a stage
 #####
 
-# Stage hooks receive the step length and α for SSP RK3, or the stage length and recombination for MIS.
-closure_before_stage_combination!(closure_fields, closure, model, Δt, α) = nothing
-closure_after_implicit_solves!(closure_fields, closure, model, Δt) = nothing
+# Every Breeze time stepper calls these hooks in each stage, in this order. A component that needs them adds methods for
+# its fields. `combination` says how the time stepper forms the stage (see below), Δt is the time step of the stage, and
+# `scratch = (ρu, ρv)` is the storage of the horizontal momentum tendencies, which is free from the solves of a stage to
+# the next evaluation of the tendencies.
+closure_before_stage_combination!(closure_fields, closure, model, Δt, combination) = nothing
+closure_before_implicit_solve!(closure_fields, closure, model, name, scratch) = nothing
+closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
 closure_before_thermodynamic_solve!(closure_fields, closure, model, Δt) = nothing
-closure_before_implicit_solve!(closure_fields, closure, model, name) = nothing
-closure_store_initial_state!(closure_fields, closure, model, U⁰) = nothing
+closure_after_implicit_solves!(closure_fields, closure, model, Δt, scratch) = nothing
 
+# Whether the implicit solve of `name` precedes those of the other variables
 solved_before_other_variables(closure, name) = false
 
-closure_prognostics_solved_first(model) = false
+#####
+##### How a time stepper forms a stage
+#####
 
-closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
-
-# MIS combines earlier states with weights α + γ and slow tendencies with weights β / dᵢ.
-struct StageRecombination{W, B, U, S}
+# Stage i combines the states Yⱼ of the stages before it and their tendencies Gⱼ = G(Yⱼ₋₁), with Y₀ = Uⁿ:
+#
+#     Yᵢ = Σⱼ wᵢⱼ Yⱼ + Δt Σⱼ bᵢⱼ Gⱼ,   Σⱼ wᵢⱼ = 1,
+#
+# where a weight can be negative. This is the general case, a multirate infinitesimal step.
+struct StageRecombination{W, B, U}
     stage :: Int
     stages :: Int
-    state_weights :: W
-    tendency_weights :: B
+    state_weights :: W    # (wᵢ₀, …, wᵢ,ᵢ₋₁)
+    tendency_weights :: B # (bᵢ₁, …, bᵢᵢ)
+    step_start_state :: U # Uⁿ, with the halos of its horizontal momentum if the model `uses_earlier_stages`
+end
+
+# Yᵢ = Uⁿ + Δt Gᵢ: every stage of Wicker–Skamarock RK3
+struct StepStartCombination end
+
+# Yᵢ = (1 - α) Uⁿ + α (Yᵢ₋₁ + Δt Gᵢ): every stage of SSP RK3, where Δt is the time step of the whole step
+struct ConvexCombination{A, U, G}
+    α :: A
     step_start_state :: U
-    storage :: S
+    tendencies :: G
 end
 
-# RK3 uses only the initial state and the latest slow tendency.
-struct SingleStateRecombination{S}
-    storage :: S
-end
+# The number of stages that a component has to size its storage for: none, if no stage depends on the ones before it
+# otherwise than through the state
+stage_count(timestepper) = 0
 
-closure_stage_storage(timestepper) = nothing
+# Whether a component keeps something of each stage for the later ones, or compares a stage with the start of the step.
+# The time stepper then stores the halos of the horizontal momentum of Uⁿ, and its stages have integer indices
+uses_earlier_stages(closure) = false
+uses_earlier_stages(closures::Tuple) = any(uses_earlier_stages, closures)
 
-build_closure_stage_storage(closure_fields, closure, grid, stages) = nothing
+#####
+##### Closure fields
+#####
 
-# The time stepper is constructed before the closure fields are available.
-materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = timestepper
-
-build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics) =
+# Extended by closures whose fields depend on the microphysics or on the number of stages
+build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics, stages) =
     build_closure_fields(grid, clock, scalar_names, boundary_conditions, closure)
-build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closures::Tuple, microphysics) =
-    map(closure -> build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics), closures)
+build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closures::Tuple, microphysics, stages) =
+    map(closure -> build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics, stages), closures)
 
 #####
 ##### The hooks of a tuple of closures: each member's, in the order of the tuple
 #####
 
-for hook in (:closure_after_implicit_solves!, :closure_before_thermodynamic_solve!, :closure_before_implicit_solve!,
-             :closure_after_first_solves!, :closure_store_initial_state!)
+for (hook, arguments) in ((:closure_before_stage_combination!, (:Δt, :combination)),
+                          (:closure_before_implicit_solve!, (:name, :scratch)),
+                          (:closure_after_first_solves!, (:Δt,)),
+                          (:closure_before_thermodynamic_solve!, (:Δt,)),
+                          (:closure_after_implicit_solves!, (:Δt, :scratch)))
     @eval begin
-        $hook(::Tuple{}, ::Tuple{}, model, argument) = nothing
+        $hook(::Tuple{}, ::Tuple{}, model, $(arguments...)) = nothing
 
-        function $hook(closure_fields::Tuple, closures::Tuple, model, argument)
-            $hook(first(closure_fields), first(closures), model, argument)
-            $hook(Base.tail(closure_fields), Base.tail(closures), model, argument)
+        function $hook(closure_fields::Tuple, closures::Tuple, model, $(arguments...))
+            $hook(first(closure_fields), first(closures), model, $(arguments...))
+            $hook(Base.tail(closure_fields), Base.tail(closures), model, $(arguments...))
             return nothing
         end
     end
 end
 
-closure_before_stage_combination!(::Tuple{}, ::Tuple{}, model, Δt, α) = nothing
-
-function closure_before_stage_combination!(closure_fields::Tuple, closures::Tuple, model, Δt, α)
-    closure_before_stage_combination!(first(closure_fields), first(closures), model, Δt, member_recombination(α, first))
-    closure_before_stage_combination!(Base.tail(closure_fields), Base.tail(closures), model, Δt, member_recombination(α, Base.tail))
-    return nothing
-end
-
-# The recombination of the members of a tuple of closures: each with its own stage storage
-member_recombination(α, part) = α
-member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple}, part) =
-    StageRecombination(r.stage, r.stages, r.state_weights, r.tendency_weights, r.step_start_state, part(r.storage))
-member_recombination(r::StageRecombination{<:Any, <:Any, <:Any, <:Tuple{}}, part) = r
-member_recombination(r::SingleStateRecombination{<:Tuple}, part) = SingleStateRecombination(part(r.storage))
-member_recombination(r::SingleStateRecombination{<:Tuple{}}, part) = r
-
 solved_before_other_variables(closures::Tuple, name) = any(closure -> solved_before_other_variables(closure, name), closures)
-
-build_closure_stage_storage(closure_fields::Tuple, closures::Tuple, grid, stages) =
-    map((fields, closure) -> build_closure_stage_storage(fields, closure, grid, stages), closure_fields, closures)

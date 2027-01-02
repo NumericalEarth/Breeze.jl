@@ -215,12 +215,9 @@ end
 # `:WickerSkamarock3`) with round-to-nearest carry uniform types across every stage once the stage
 # index and coefficients are traced, so the first `s - 1` stages trace once as one loop body, and
 # the last stage after the loop (as for SSP RK3 above), instead of unrolling `s` copies of the stage.
-# A closure that stores its stages (`closure_storage`) unrolls them.
-const ReactantTwoRegisterMISModel =
-    AtmosphereModel{<:CompressibleDynamics, <:Any, <:ReactantState,
-                    <:MultirateInfinitesimalStep{<:Any, <:TwoRegisterStorage, <:Any, <:Any, <:Any, <:Any, <:RoundToNearest,
-                                                 <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any,
-                                                 Nothing}}
+# The stage of a time stepper built with `unroll_stages = true` keeps its integer index (see `stage_ref_value`), and its
+# stages are traced one by one.
+const RolledMultirateStage = MultirateStage{<:RNumber}
 
 device_number(x::Number) = ConcreteRNumber(x)
 device_number(x::RNumber) = x
@@ -287,7 +284,7 @@ TimeSteppers.recovered_state_residual(::TracedRNumber, ts) = ts.residual
 
 TimeSteppers.has_increment_forcing(::TracedRNumber, tableau) = !all(iszero, tableau.γ)
 
-function OceananigansTimeSteppers.time_step!(model::ReactantTwoRegisterMISModel, Δt; callbacks=[])
+function TimeSteppers.multirate_time_step!(::RolledMultirateStage, model, Δt, callbacks)
     # `+ zero(Δt)` as for SSP RK3 above: the stage must not alias the traced argument.
     stage_Δt = Δt + zero(Δt)
     prepare_multirate_step!(model, stage_Δt, callbacks)

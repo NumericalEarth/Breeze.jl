@@ -21,7 +21,7 @@ using Breeze.AtmosphereModels: AtmosphereModels, AtmosphereModel, compute_pressu
                                 thermodynamic_density_name,
                                 closure_before_stage_combination!, closure_before_implicit_solve!,
                                 closure_before_thermodynamic_solve!, closure_after_implicit_solves!,
-                                closure_after_first_solves!, closure_store_initial_state!
+                                closure_after_first_solves!, ConvexCombination
 
 using Breeze.CompressibleEquations: implicit_steps_in_place!
 
@@ -73,10 +73,6 @@ struct SSPRungeKutta3{FT, U0, TG, TI, R} <: AbstractTimeStepper
     rounding :: R
 end
 
-# The stage updates every prognostic explicitly, then solves the closure's prognostics that ask to come first, then
-# momentum and the tracers in the order of the prognostic fields, the thermodynamic variable last
-AtmosphereModels.closure_prognostics_solved_first(::AtmosphereModel{<:Any, <:Any, <:Any, <:SSPRungeKutta3}) = true
-
 # A Shu-Osher stage u^(m) = (1 - α) u^(0) + α (u^(m-1) + Δt G) sits at cₘ = αₘ (cₘ₋₁ + 1)
 stage_abscissae(ts::SSPRungeKutta3) = (ts.α¹, ts.α² * (ts.α¹ + 1))
 
@@ -123,6 +119,7 @@ function SSPRungeKutta3(grid, prognostic_fields;
                         cache_advecting_state = false,   # accepted for TimeStepper-call uniformity; unused
                         moisture_forcing_names = nothing, # accepted for TimeStepper-call uniformity; unused
                         microphysical_names = (),         # accepted for TimeStepper-call uniformity; unused
+                        unroll_stages = false,            # accepted for TimeStepper-call uniformity; unused
                         Gⁿ::TG = map(similar, prognostic_fields),
                         U⁰::U0 = map(similar, prognostic_fields),
                         rounding = RoundToNearest()) where {TI, TG, U0}
@@ -159,7 +156,8 @@ and ``G`` is the current tendency. The sum is rounded by the time stepper's roun
 """
 function ssp_rk3_substep!(model, Δt, α, save_initial=Val(false))
     kernel_Δt = kernel_time_step(model.grid.architecture, model.grid, Δt)
-    closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, α)
+    combination = ConvexCombination(α, model.timestepper.U⁰, model.timestepper.Gⁿ)
+    closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, combination)
     @apply_regionally launch_ssp_rk3_substep!(model, kernel_Δt, α, save_initial)
     implicit_stage_solves!(model, α * Δt)
     return nothing
@@ -381,8 +379,7 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     # First stage: u^(1) = u^(0) + Δt * G(u^(0))
     #
 
-    # The first stage's kernels store U⁰; a closure that reads more of it than they update stores that here
-    closure_store_initial_state!(model.closure_fields, model.closure, model, ts.U⁰)
+    store_step_start_momentum_halos!(ts.U⁰, model) # the first stage's kernels store the rest of U⁰
 
     compute_flux_bc_tendencies!(model)
     compute_closure_tendencies!(model)
