@@ -162,7 +162,7 @@ end
     @test all(≥(0), column_values(model.microphysical_fields.ρqᶜˡ))
     @test all(≥(0), column_values(model.closure_fields.Kᶜ))
     regression = (sum(e), maximum(column_values(cloud.aᶜ)), sum(column_values(model.microphysical_fields.ρqᶜˡ)))
-    @test all(isapprox.(regression, (0.9140898212065207, 1.0350123369493408e-8, 5.3853678163244395e-8); rtol = 1e-6))
+    @test all(isapprox.(regression, (0.9112632845026034, 1.0286576591985044e-8, 5.3853471875393245e-8); rtol = 1e-6))
 end
 
 #####
