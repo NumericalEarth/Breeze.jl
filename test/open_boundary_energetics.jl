@@ -69,10 +69,11 @@ end
 end
 
 # The stage kernels store the momentum of the start of the step on the faces that they update, which leaves out the last
-# face of an open direction. The energy budget of a stage interpolates from it
-@testset "The initial momentum on boundary faces with a normal flow ($timestepper)" for
-        timestepper in (:SSPRungeKutta3, :MultirateInfinitesimalStep)
-    model = uniform_flow_box(timestepper, (5.0, 5.0))
+# face of an open direction and the halos of a periodic one. The energy budget of a stage interpolates from both
+@testset "The initial momentum on boundary faces with a normal flow ($timestepper, open = $open)" for
+        timestepper in (:SSPRungeKutta3, :MultirateInfinitesimalStep), open in (true, false)
+
+    model = uniform_flow_box(timestepper, open ? (5.0, 5.0) : nothing)
     step_uniform_flow!(model, 5, 5)
     step_start = timestepper === :SSPRungeKutta3 ? model.timestepper.U⁰ : model.timestepper.Uⁿ
 

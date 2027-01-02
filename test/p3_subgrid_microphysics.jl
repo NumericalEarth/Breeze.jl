@@ -125,6 +125,22 @@ end
     end
 end
 
+@testset "P3 subgrid microphysics: water is conserved and θ is untouched" begin
+    constants = ThermodynamicConstants(Float64)
+    qᵛ⁺ = cell_saturation(9.5e-3, constants)
+    for ωᵐ in (0.0, 1e-2), (excess, qᶜˡ, qʳ) in ((-2e-4, 6e-4, 1e-4), (2e-4, 0.0, 1e-5), (-5e-4, 1e-4, 0.0)),
+        stage in (nothing, LiquidRelaxationStage(30.0, qᶜˡ, 2e8, true))
+
+        statistics = mixture(0.1, 1.5e-3, -1.7e-4, 3e-4, 2e-4; ωᵐ)
+        rates = cell_rates(all_processes, qᵛ⁺ + excess, qᶜˡ, constants; qʳ, statistics, stage)
+        ℳ = P3MicrophysicalState(qᶜˡ, 2e8, qʳ, ifelse(qʳ > 0, 1e4, 0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        result = PPP.p3_tendencies(all_processes, 1.0, ℳ, PPP.p3_process_properties(all_processes, 1.0, ℳ), rates)
+        water = result.tendency_ρqᵛ + result.tendency_ρqᶜˡ + result.tendency_ρqʳ + result.tendency_ρqⁱ + result.tendency_ρqʷⁱ
+        @test abs(water) ≤ 10 * eps() * (abs(result.tendency_ρqᵛ) + abs(result.tendency_ρqʳ) + eps())
+        @test PPP.p3_tendency_component(result, Val(:ρθ)) == 0
+    end
+end
+
 @testset "P3 subgrid microphysics: droplets activated in the saturated tail grow" begin
     constants = ThermodynamicConstants(Float64)
     aerosol = AerosolActivation(AerosolMode())
