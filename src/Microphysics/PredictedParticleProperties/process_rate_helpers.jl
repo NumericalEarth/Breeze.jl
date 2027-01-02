@@ -251,7 +251,7 @@ end
     qᵛ_after = qᵛ - liquid_change
     deposition = implicit_ice_deposition(parameters, deposition, ice_relaxation, qᵛ_after, liquid_change,
                                          T, P, qᵗ, constants, freezing_temperature, liquid_Δt, arithmetic,
-                                         start, vapor_offset)
+                                         start, vapor_offset, temperature_tendency)
 
     # Deposition and nucleation, over the stage where it is longer than `sink_timescale`
     available_vapor = max(0, qᵛ_after + liquid_Δt * vapor_tendency)
@@ -269,19 +269,21 @@ end
 
 # The explicit deposition rate, where no relaxation coefficient is given
 @inline implicit_ice_deposition(::Nothing, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt,
-                                arithmetic = IEEEArithmetic(), start = nothing, vapor_offset = zero(qᵛ)) = deposition
+                                arithmetic = IEEEArithmetic(), start = nothing, vapor_offset = zero(qᵛ),
+                                temperature_tendency = zero(qᵛ)) = deposition
 
 # Deposition onto dry ice relaxed implicitly over the stage `Δt` (see `limit_ice_vapor_rates`), at the
 # state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets
 # (`stage_end_temperature`). A zero coefficient (no dry ice, or no stage) keeps the explicit rate `deposition`.
 @inline function implicit_ice_deposition(parameters, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
                                          freezing_temperature, Δt, arithmetic = IEEEArithmetic(),
-                                         start = nothing, vapor_offset = zero(qᵛ))
+                                         start = nothing, vapor_offset = zero(qᵛ), temperature_tendency = zero(qᵛ))
     FT = typeof(qᵛ)
     Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
-    T_after = stage_end_temperature(start, T, liquid_change, vapor_offset, @withmath(arithmetic, ℒˡ / cᵖᵈ))
+    T_after = stage_end_temperature(start, T, liquid_change, vapor_offset, @withmath(arithmetic, ℒˡ / cᵖᵈ),
+                                    temperature_tendency, Δt)
     qᵛ⁺ⁱ = p3_adjustment_ice_saturation_specific_humidity(T_after, P, qᵗ, constants, freezing_temperature, arithmetic)
     ℒⁱ = sublimation_latent_heat(constants, T_after)
     ξⁱ = ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, Rᵛ, T_after)

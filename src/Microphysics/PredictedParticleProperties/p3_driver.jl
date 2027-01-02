@@ -286,11 +286,12 @@ end
     Δqᵛ = @withmath arithmetic (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
     Gᵛ = @withmath arithmetic AM.accumulated_tendency(i, j, k, G.ρqᵛ, stage, Val(:ρqᵛ)) / ρ
     unbounded = convert(typeof(Δt), Inf)
+    Δtᶠ = stage_forcing_interval(grid_stage.start, stage.Δt, stage.elapsed)
     return LiquidRelaxationStage(Δt, ifelse(active, qᶜˡ, zero(qᶜˡ)), ifelse(active, nᶜˡ, zero(nᶜˡ)), active,
                                  ifelse(active, Δqᵛ, zero(Δqᵛ)),
                                  ifelse(active, qʳ, unbounded), ifelse(active, qʷⁱ, unbounded),
                                  ifelse(active, Gᵛ, zero(Gᵛ)),
-                                 ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt)),
+                                 ifelse(active, Δtᶠ, zero(stage.Δt)),
                                  stage_start_when_active(grid_stage.start, active))
 end
 
@@ -303,7 +304,8 @@ end
     active = AM.stage_interval_is_known(stage)
     @inbounds ρqᵛ = stage.current.ρqᵛ[i, j, k]
     Δqᵛ = @withmath arithmetic (AM.stage_start_value(i, j, k, stage, Val(:ρqᵛ)) - ρqᵛ) / ρ
-    return ifelse(active, Δqᵛ, zero(Δqᵛ)), ifelse(active, stage.Δt - stage.elapsed, zero(stage.Δt))
+    Δtᶠ = stage_forcing_interval(grid_stage.start, stage.Δt, stage.elapsed)
+    return ifelse(active, Δqᵛ, zero(Δqᵛ)), ifelse(active, Δtᶠ, zero(stage.Δt))
 end
 
 # Before the first time step the stage starts from the rate state.
@@ -848,9 +850,9 @@ end
 #####     hydrometeor field (`AtmosphereModels.stage_remainder`), in magnitude, so that a
 #####     negative remainder that the relaxations would refill is worked on too;
 #####   * the vapor is below the saturation threshold after adding what the implicit liquid
-#####     relaxation adds to the vapor excess of the rate state: the vapor the stage starts
-#####     with above that state, with its latent heat (`ξˡ Δqᵛ`), and the external forcing
-#####     over the rest of the stage (`Δtᶠ Aˡ`);
+#####     relaxation adds to the vapor excess of the rate state: the difference to the excess
+#####     of the stage start (`stage_start_vapor_excess`), and the external forcing over the
+#####     stage (`Δtᶠ Aˡ`, `stage_forcing_interval`);
 #####   * the scheme has no process that acts in clear, subsaturated air: no prognostic vapor
 #####     excess and no subgrid condensation, whose correlation Γ condenses where the grid
 #####     mean is subsaturated.
