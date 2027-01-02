@@ -71,6 +71,16 @@ end
     end
 end
 
+@testset "Printing of a closure with a distribution and of its components" begin
+    shoc = SimplifiedHigherOrderClosure(Float64)
+    @test summary(shoc) == "SimplifiedHigherOrderClosure{VerticallyImplicitTimeDiscretization}"
+    @test all(line -> occursin(line, sprint(show, shoc)), ("BlendedMixingLength{Float64}", "ℂᴾ: 0.1", "DoubleGaussianPDF"))
+    @test summary(DoubleGaussian()) == "DoubleGaussian(DoubleGaussianPDF, third moment: AlgebraicThirdMoment)"
+    @test sprint(show, ReturnToIsotropyTimeScale()) == "ReturnToIsotropyTimeScale()"
+    @test occursin("width = 0.01", sprint(show, Breeze.TurbulenceClosures.SmoothClipping(Float64)))
+    @test sprint(show, PerColumnCoefficient(zeros(2, 3))) == "PerColumnCoefficient of 2×3 Matrix{Float64}"
+end
+
 @testset "A boundary condition of its own keeps the diffusivity of the TKE apart" begin
     grid = RectilinearGrid(default_arch; size = (4, 4), x = (0, 1), z = (0, 1), topology = (Bounded, Flat, Bounded))
     west(value) = FieldBoundaryConditions(grid, (Center(), Center(), Face()); west = ValueBoundaryCondition(value))
