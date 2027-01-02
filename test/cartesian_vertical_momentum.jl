@@ -137,9 +137,9 @@ three_sweep_cases = [(FT, name, implicit_advection, bounded, true)
 flat_cases = [(FT, :flat, implicit_advection, bounded, damped)
               for FT in (Float32, Float64), damped in (true, false), implicit_advection in (true, false),
                   bounded in (true, false)][:]
-if !exhaustive_tests()
-    three_sweep_cases = three_sweep_cases[gpu_or_cpu([1, 10], [1, 4, 7, 10])]
-    flat_cases = flat_cases[gpu_or_cpu([1], [1, 6, 12, 15])]
+if !exhaustive_tests() # `:inside` is added below, and `:default` is in the test of steep terrain
+    three_sweep_cases = three_sweep_cases[gpu_or_cpu([1, 10], [10])]
+    flat_cases = flat_cases[gpu_or_cpu([1], [1, 16])]
 end
 push!(three_sweep_cases, (Float64, :inside, true, true, true))
 
@@ -176,7 +176,7 @@ steep_bump(x, y) = 3 * bump(x, y)
 @testset "Column solves agree with the added mass of steep terrain [$FT, $name, bounded = $bounded]" for
         (FT, name, bounded) in test_sweep([(Float64, :adjoint, true), (Float64, :default, false),
                                        (Float64, :inside, false), (Float32, :adjoint, false)];
-                                          representatives = gpu_or_cpu(1, 3))
+                                          representatives = gpu_or_cpu(1, 2))
 
     grid = substep_grid(FT, steep_bump; bounded)
     kw = (; pairing = pairings[name], implicit_advection = true)
@@ -276,13 +276,13 @@ column_update_cases = [(FT, sides, formulation, damped, timestepper)
                                                               (two_level_decay, false, :MultirateInfinitesimalStep),
                                                               (two_level_decay, true, :AcousticRungeKutta3)),
                         sides in ((Periodic, Periodic), (Bounded, Bounded)), FT in (Float64, Float32)][:]
-column_update_cases = exhaustive_tests() ? column_update_cases : column_update_cases[gpu_or_cpu([11], [1, 4, 6, 11])]
+column_update_cases = exhaustive_tests() ? column_update_cases : column_update_cases[gpu_or_cpu([11], [1, 11])]
 
 # Slices, where one direction has no edges
 slice_cases = [(Float64, sides, formulation, true, :AcousticRungeKutta3)
                for sides in ((Flat, Periodic), (Periodic, Flat)),
                    formulation in (LinearDecay(), two_level_decay)][:]
-column_update_cases = [column_update_cases; exhaustive_tests() ? slice_cases : slice_cases[gpu_or_cpu([1], 1:4)]]
+column_update_cases = [column_update_cases; exhaustive_tests() ? slice_cases : slice_cases[gpu_or_cpu([1], [1, 4])]]
 
 @testset "AdjointPressureFlux: column and point updates of the momentum agree \
           [$FT, $(join(nameof.(sides), ", ")), \
@@ -326,7 +326,7 @@ sphere_cases = [(FT, λ_topology, formulation, damped, timestepper)
                 for (formulation, damped, timestepper) in ((LinearDecay(), true, :AcousticRungeKutta3),
                                                           (two_level_decay, true, :MultirateInfinitesimalStep)),
                     λ_topology in (Bounded, Periodic), FT in (Float64, Float32)][:]
-sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], [1, 2, 3, 8])]
+sphere_cases = exhaustive_tests() ? sphere_cases : sphere_cases[gpu_or_cpu([5], [3, 6])]
 
 @testset "AdjointPressureFlux: column and point updates on a LatitudeLongitudeGrid \
           [$FT, $(nameof(λ_topology)), $(nameof(typeof(formulation))), $timestepper]" for
@@ -565,7 +565,7 @@ if default_arch isa CPU || exhaustive_tests() # these models are on the CPU, or 
 end
 
 @testset "The discrete acoustic energy on a walled LatitudeLongitudeGrid [$name]" for
-        (name, pairing) in pairs((; column_update, point_update))
+        (name, pairing) in test_sweep([:column_update => column_update, :point_update => point_update])
 
     ΔE, ΔẼ = invariant_drift(pairing; three_dimensional = true, sphere = true)
     @printf("    sphere, %s: max |ΔE/E| %.3e   max |ΔẼ/Ẽ| %.3e\n", name, ΔE, ΔẼ)
