@@ -134,6 +134,48 @@ function closure_energy_conversions(model; water_densities = p3_water_densities(
             β = β, stored_β = mapreduce(budget_column, hcat, (cloud.b_θ, cloud.b_qᵛ, cloud.b_qˡ, cloud.b_qⁱ)))
 end
 
+@testset "The stored stratification of the applied fluxes follows the state" begin
+    model = moist_tke_column(path = :shoc, surface_fluxes = true)
+    cloud = model.closure_fields.subgrid_cloud.cloud
+    evaluated(k) = Breeze.TurbulenceClosures.evaluated_applied_stratificationᶜᶜᶠ(1, 1, k, model.grid,
+                       Breeze.TurbulenceClosures.applied_flux_state(model), cloud)
+    stratification() = [evaluated(k) for k in 2:size(model.grid, 3)]
+    first_state = stratification()
+    @test budget_column(cloud.N²ᵇ)[2:end-1] == first_state
+
+    # An evaluation of the closure fields stores that of a new state, and so do the implicit solves for the state they
+    # produced
+    set!(model; θ = z -> 299 + 0.004z)
+    new_state = stratification()
+    @test !(new_state ≈ first_state)
+    @test budget_column(cloud.N²ᵇ)[2:end-1] == new_state
+
+    ρθ = parent(model.formulation.potential_temperature_density)
+    ρθ .*= reshape(range(1, 1.01, length = length(ρθ)), size(ρθ))
+    solved_state = stratification()
+    @test !(solved_state ≈ new_state)
+    Breeze.AtmosphereModels.closure_after_implicit_solves!(model.closure_fields, model.closure, model, 10.0,
+                                                           model.timestepper.Gⁿ)
+    @test budget_column(cloud.N²ᵇ)[2:end-1] == solved_state
+end
+
+@testset "The stored θʷ and qʷ of an evaluation of the closure fields follow the state" begin
+    model = moist_tke_column(path = :rational, surface_fluxes = true)
+    cloud = model.closure_fields.subgrid_cloud.cloud
+    distributed_water(state) = Breeze.TurbulenceClosures.distributed_water(state, model.grid)
+    formed_water() = map(f -> [f[1, 1, k] for k in 1:size(model.grid, 3)],
+                         Tuple(distributed_water(Breeze.TurbulenceClosures.applied_flux_state(model)))[1:2])
+    first_state = formed_water()
+    @test map(budget_column, cloud.stored_water) == first_state
+    set!(model; θ = z -> 299 + 0.004z, qᵗ = z -> 0.012 * exp(-z / 2000))
+    @test all(.!(formed_water() .≈ first_state))
+    @test map(budget_column, cloud.stored_water) == formed_water()
+
+    # An evaluation reads the stored values
+    water = distributed_water(Breeze.TurbulenceClosures.evaluated_state(model, cloud))
+    @test (water.θ, water.qᵗ) === cloud.stored_water
+end
+
 @testset "TKE conversions of the applied fluxes (rain = $rain, $path)" for rain in (false, true), path in (:shoc, :rational)
     model = moist_tke_column(; rain, path)
     Oceananigans.TimeSteppers.update_state!(model)

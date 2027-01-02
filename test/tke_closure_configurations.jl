@@ -100,12 +100,35 @@ end
     @test fields.Kᵉ !== fields.Kᶜ
 end
 
+@testset "Closure methods without a distribution or a moisture dependence" begin
+    TC = Breeze.TurbulenceClosures
+    @test_throws ArgumentError SimplifiedHigherOrderClosure(stability_functions = ConstantStabilityFunctions())
+    stability_functions = ConstantStabilityFunctions()
+    (; ℂᵘ, ℂᴰ) = stability_functions
+    @test TC.neutral_wall_length_coefficient(stability_functions) ≈ 0.4 * (ℂᴰ / ℂᵘ^3)^(1/4)
+
+    grid = RectilinearGrid(default_arch; size = 4, z = (0, 1), topology = (Flat, Flat, Bounded))
+    statistics = Breeze.AtmosphereModels.supersaturation_statistics(TurbulenceClosureStatistics(), 1, 1, 1, grid,
+                                                                    nothing, nothing, nothing)
+    @test statistics == (; μ = 0, σ = 0, skewness = 0, f⁺ = 0)
+    @test Breeze.AtmosphereModels.closure_fields_kernel_parameters(grid, [TKEBasedTurbulenceClosure()]) === :xyz
+    @test TC.exner_exponent_moisture_derivative(Breeze.Thermodynamics.DryExponent(), 290.0, 1005.0, 287.0, 461.0, 1005.0,
+                                                1850.0) === 0.0
+    @test TC.bottom_boundary_flux(ValueBoundaryCondition(1), 1, 1, grid, nothing) === 0.0
+end
+
 # Only a P3 that condenses over the closure's distribution needs the statistics of the vapor excess stored
 @testset "P3 with prescribed statistics stores none of the closure's" begin
     p3(statistics) = P3Microphysics(; condensation = SubgridCondensation(statistics))
     column(statistics) = trade_cumulus_column(SimplifiedHigherOrderClosure(); microphysics = p3(statistics))
     stored(model) = keys(model.closure_fields.subgrid_cloud.cloud)
     @test :ωᵐ ∈ stored(column(TurbulenceClosureStatistics()))
+
+    # The stored mixing rate of the components is inverse to ℂᵐ
+    ωᵐ(ℂᵐ) = column_values(trade_cumulus_column(with_parameters(SimplifiedHigherOrderClosure(); ℂᵐ);
+                                                microphysics = p3(TurbulenceClosureStatistics())).closure_fields.subgrid_cloud.cloud.ωᵐ)
+    @test maximum(ωᵐ(1)) > 0
+    @test ωᵐ(1) ≈ 4 * ωᵐ(4)
 
     model = column(PrescribedStatistics(1e-4))
     @test :ωᵐ ∉ stored(model)
@@ -237,6 +260,21 @@ end
     rates = Breeze.TurbulenceClosures.stored_phase_relaxation_rates(cloud, 1, 1, 20, model.grid, s)
     @test rates.ωˡ > 0 && (rates.ωᵈⁱ > 0) == ice
     @test s.phase_equilibrium === WarmPhaseEquilibrium()
+end
+
+# The saturated air of a cell shares its response among cloud liquid, dry ice and wet ice by their relaxation rates
+@testset "Shares of the saturated response" begin
+    shares(tₑ, aʷ; ωˡ = 0.0, ωᵈⁱ = 0.0, ωʷⁱ = 0.0) =
+        (rates = (; ωˡ, ωᵈⁱ, ωʷⁱ); Breeze.TurbulenceClosures.saturated_response_shares(tₑ, aʷ, rates, rates))
+
+    # Over a long time the whole response is taken: by the liquid alone, or by the two kinds of ice in the whole cell
+    @test all(shares(1e12, 0.3; ωˡ = 0.1) .≈ (1, 0, 0))
+    @test all(shares(1e12, 0.3; ωᵈⁱ = 0.02, ωʷⁱ = 0.01) .≈ (0, 2/3, 1/3))
+
+    # In the saturated part, the ice competes with the liquid
+    η, ηⁱ, ηʷⁱ = shares(1e12, 1.0; ωˡ = 0.1, ωᵈⁱ = 0.06, ωʷⁱ = 0.04)
+    @test all((η, ηⁱ, ηʷⁱ) .≈ (0.5, 0.3, 0.2))
+    @test all(shares(1e-9, 0.3; ωˡ = 0.1, ωᵈⁱ = 0.06) .< 1e-9)
 end
 
 #####
