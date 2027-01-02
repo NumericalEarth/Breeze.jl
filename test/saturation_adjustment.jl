@@ -46,7 +46,8 @@ saturation_formulations(FT) = (ThermodynamicConstants(FT),
     saturations = map(saturation_formulations(FT)) do constants
         map(cases) do (equilibrium, θ, ρ, qᵗ)
             adjustment = SaturationAdjustment(FT; equilibrium, solver = SecantSolver(FT))
-            𝒰₀ = LiquidIceDensityState(FT(θ), MoistureMassFractions(FT(qᵗ)), pˢᵗ, FT(ρ), Breeze.NewtonSolver(FT), VaporEquivalentExponent())
+            𝒰₀ = LiquidIceDensityState(FT(θ), MoistureMassFractions(FT(qᵗ)), pˢᵗ, FT(ρ), Breeze.NewtonSolver(FT),
+                                       VaporEquivalentExponent())
             𝒰₁ = adjust_thermodynamic_state(𝒰₀, adjustment, constants)
             T = Breeze.Thermodynamics.temperature(𝒰₁, constants)
             q = 𝒰₁.moisture_mass_fractions

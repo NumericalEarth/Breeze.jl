@@ -219,13 +219,13 @@ end
     end
     still, carried = tendencies(0.0), tendencies(w₀)
     ρ = column_values(still.dynamics.reference_state.density)
-    cl = still.closure_fields.subgrid_cloud.cloud
-    P = column_values(cl.P)
+    cloud = still.closure_fields.subgrid_cloud.cloud
+    P = column_values(cloud.P)
     Gᵉ = column_values(still.timestepper.Gⁿ.ρe)
     Gᶿ = column_values(still.timestepper.Gⁿ.ρθ)
 
     # What the shear gives and the TKE does not keep is its dissipation, which heats the air
-    heating = column_values(cl.ĉᵖΠ) .* Gᶿ
+    heating = column_values(cloud.ĉᵖΠ) .* Gᶿ
     @test all(>(0), heating)
     @test heating ≈ ρ .* P .- Gᵉ rtol=1e-12
 

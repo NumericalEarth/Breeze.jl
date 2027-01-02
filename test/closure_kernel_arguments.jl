@@ -30,7 +30,8 @@ end
 Base.size(a::DeviceArrayStandIn) = a.dims
 
 struct DeviceArrayAdaptor end
-Adapt.adapt_storage(::DeviceArrayAdaptor, a::Array{T, N}) where {T, N} = DeviceArrayStandIn{T, N}(0, sizeof(a), size(a), length(a))
+Adapt.adapt_storage(::DeviceArrayAdaptor, a::Array{T, N}) where {T, N} =
+    DeviceArrayStandIn{T, N}(0, sizeof(a), size(a), length(a))
 
 device_arguments(::CPU, args) = adapt(DeviceArrayAdaptor(), args)
 device_arguments(arch, args) = convert_to_device(arch, args)

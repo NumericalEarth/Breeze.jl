@@ -501,7 +501,8 @@ end
 # coefficient set, Yᵢ = Uⁿ + Σⱼ (αᵢⱼ + γᵢⱼ) (Yⱼ - Uⁿ) + Δt Σⱼ βᵢⱼ S(Yⱼ₋₁), with no substepper. A
 # tracer that decays at the rate of its specific value, ∂t(ρc) = -c / τ, follows that recursion
 # to round-off at every level, and the exact decay to the order of the slow method.
-@testset "MIS on a single column with anelastic dynamics [$coefficients, $FT]" for coefficients in (:SSPMIS43, :MIS4a, :WickerSkamarock3), FT in all_float_types()
+@testset "MIS on a single column with anelastic dynamics [$coefficients, $FT]" for
+        coefficients in (:SSPMIS43, :MIS4a, :WickerSkamarock3), FT in all_float_types()
     grid = RectilinearGrid(default_arch, FT; size = 8, z = (0, 1000), topology = (Flat, Flat, Bounded))
     τ = 100
     decay(z, t, c, τ) = -c / τ

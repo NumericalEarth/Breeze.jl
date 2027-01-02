@@ -9,7 +9,8 @@ using Breeze
 using Breeze.TurbulenceClosures
 using Breeze.AtmosphereModels: PrescribedStatistics
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, AerosolActivation, AerosolMode,
-                                                       SubgridCondensation, CloudCondensationOnly, AllProcesses, P3MicrophysicalState, LiquidRelaxationStage,
+                                                       SubgridCondensation, CloudCondensationOnly, AllProcesses,
+                                                       P3MicrophysicalState, LiquidRelaxationStage,
                                                        compute_p3_process_rates, subgrid_process_distribution
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, saturation_specific_humidity, PlanarLiquidSurface, density
@@ -45,13 +46,14 @@ all_processes = subgrid_p3(AllProcesses())
 @testset "P3 subgrid microphysics: zero spread recovers the grid-mean rates bitwise" begin
     @test_throws ArgumentError SubgridCondensation(PrescribedStatistics(1e-4); processes = :all)
     constants = ThermodynamicConstants(Float64)
+    statistics = gaussian(0.0)
     for (T, qⁱ, nⁱ) in ((285.0, 0.0, 0.0), (250.0, 0.0, 0.0), (250.0, 1e-5, 1e4))
         qᵛ⁺ = cell_saturation(9.5e-3, constants; T)
         for (excess, qᶜˡ, qʳ) in ((-5e-4, 1e-4, 0.0), (2e-4, 1e-3, 1e-4), (-5e-4, 0.0, 1e-5), (2e-4, 0.0, 0.0), (1e-5, 2e-3, 2e-4))
             qᵛ = qᵛ⁺ + excess * qᵛ⁺ / 1e-2
             for stage in (nothing, LiquidRelaxationStage(30.0, qᶜˡ, 2e8, true), LiquidRelaxationStage(300.0, qᶜˡ, 2e8, true))
-                reference = cell_rates(only_condensation, qᵛ, qᶜˡ, constants; T, qʳ, qⁱ, nⁱ, statistics = gaussian(0.0), stage)
-                @test cell_rates(all_processes, qᵛ, qᶜˡ, constants; T, qʳ, qⁱ, nⁱ, statistics = gaussian(0.0), stage) === reference
+                reference = cell_rates(only_condensation, qᵛ, qᶜˡ, constants; T, qʳ, qⁱ, nⁱ, statistics, stage)
+                @test cell_rates(all_processes, qᵛ, qᶜˡ, constants; T, qʳ, qⁱ, nⁱ, statistics, stage) === reference
                 qⁱ > 0 && @test reference.deposition > 0
             end
         end
@@ -99,9 +101,9 @@ end
     qᵛ⁺ = cell_saturation(9.5e-3, constants)
     for sink in (PPP.UniformActivationSink(), PPP.ProportionalActivationSink())
         grid_mean = P3Microphysics(; aerosol, activation_vapor_sink = sink,
-                                    condensation = SubgridCondensation(PrescribedStatistics(0.0)))
+                                   condensation = SubgridCondensation(PrescribedStatistics(0.0)))
         subgrid = P3Microphysics(; aerosol, activation_vapor_sink = sink,
-                                  condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses()))
+                                 condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses()))
         for Δt in (1.0, 30.0, 300.0), qᶜˡ in (0.0, 1e-4), excess in (-5e-4, 2e-4)
             qᵛ = qᵛ⁺ + excess
             stage = LiquidRelaxationStage(Δt, qᶜˡ, 0.0, true)
@@ -173,8 +175,8 @@ total_water(model) = (μ = model.microphysical_fields; ρ = column_values(model.
     W₀ = total_water(model)
     simulation = Simulation(model; Δt = 10, stop_iteration = 30)
     run!(simulation)
-    cl = model.closure_fields.subgrid_cloud.cloud
-    @test all(isfinite, column_values(cl.ΔN²ᴸ))
+    cloud = model.closure_fields.subgrid_cloud.cloud
+    @test all(isfinite, column_values(cloud.ΔN²ᴸ))
     # The statistics carry the excess over ice, below the excess over liquid in the cold cloud
     condensation = model.microphysics.condensation
     fields = PPP.subgrid_supersaturation_fields(condensation, model)
@@ -182,8 +184,8 @@ total_water(model) = (μ = model.microphysical_fields; ρ = column_values(model.
     @test all(stats.μⁱ .> stats.μ)
     @test all(abs.(stats.𝕏ⁱ) .≤ 1 + 1e-12)
     # The second moments of the ice and of the departure of the cloud liquid: realizable and finite
-    qⁱ′sⁱ′ = column_values(cl.qⁱ′sⁱ′)
-    @test all(isfinite, qⁱ′sⁱ′) && all(column_values(cl.qᵈ′²) .≥ 0)
+    qⁱ′sⁱ′ = column_values(cloud.qⁱ′sⁱ′)
+    @test all(isfinite, qⁱ′sⁱ′) && all(column_values(cloud.qᵈ′²) .≥ 0)
     @test maximum(abs, qⁱ′sⁱ′) > 0
     # The water of the closed column is conserved
     @test total_water(model) ≈ W₀ rtol = 1e-10
@@ -194,8 +196,8 @@ total_water(model) = (μ = model.microphysical_fields; ρ = column_values(model.
     Nz = size(grid, 3)
     ρᶠ = [(ρ[k] + ρ[k-1]) / 2 for k in 2:Nz]
     Kᶜ = column_values(model.closure_fields.Kᶜ)
-    faces = sum(ρᶠ .* diff(zᶜ) .* Kᶜ[2:Nz] .* column_values(cl.ΔN²ᴸ)[2:Nz])
-    centers = sum(ρ .* diff(zᶠ) .* column_values(cl.Bᴸ))
+    faces = sum(ρᶠ .* diff(zᶜ) .* Kᶜ[2:Nz] .* column_values(cloud.ΔN²ᴸ)[2:Nz])
+    centers = sum(ρ .* diff(zᶠ) .* column_values(cloud.Bᴸ))
     @test centers ≈ faces rtol = 1e-10
 end
 
@@ -221,8 +223,9 @@ end
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
     transport = PPP.air_transport_properties(T, FT(9e4), constants)
     nᶜˡ = FT(1e8)
-    statistics(a, μ, σ₁, σ₂, ωᵐ) = (; a = FT.((a, 1 - a)), μ = FT.((μ, -a * μ / (1 - a))), σ = FT.((σ₁, σ₂)), f⁺ = FT(a),
-                                     ωᵐ = FT(ωᵐ))
+    statistics(a, μ, σ₁, σ₂, ωᵐ) = (; a = FT.((a, 1 - a)), μ = FT.((μ, -a * μ / (1 - a))), σ = FT.((σ₁, σ₂)),
+                                     f⁺ = FT(a), ωᵐ = FT(ωᵐ))
+
     worst = zero(FT)
     for stats in (statistics(0.1, 1.5e-3, 3e-4, 2e-4, 0), statistics(0.05, 5e-4, 1e-4, 5e-5, 1e-2),
                   statistics(0.2, 1.5e-3, 3e-4, 5e-5, 1e-3)),
@@ -254,7 +257,8 @@ end
         # From slightly negative cloud, q★ is that of no cloud up to zero: a target above zero is not left below it
         q₀⁻ = -FT(5e-8)
         if q₀⁻ + FT(w) * q★(q₀⁻) > 0
-            q⁻ = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀⁻, FT(w), p3, ρ, transport, nᶜˡ).cloud_liquid
+            q⁻ = PPP.end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, d.ξˡ, q₀⁻, FT(w), p3, ρ, transport,
+                                                    nᶜˡ).cloud_liquid
             @test q⁻ ≥ 4 * eps(FT) * q₀⁻
         end
         # The relaxation ends at the cloud whose equilibrium condensate it relaxes toward
@@ -268,7 +272,8 @@ end
             @test residual ≤ 4 * eps(FT) || solution.bracket ≤ 2 * eps(FT) * q⁺
         end
     end
-    @info "End-of-stage cloud [$FT]: largest |q⁺ - q₀ - w q★(q⁺)| / q⁺ above 2e-12 kg/kg of $(worst / eps(FT)) eps (steep q★ converges to a bracket of 2 eps instead)"
+    @info "End-of-stage cloud [$FT]: largest |q⁺ - q₀ - w q★(q⁺)| / q⁺ above 2e-12 kg/kg of $(worst / eps(FT)) eps " *
+          "(steep q★ converges to a bracket of 2 eps instead)"
 end
 
 # A shallow cloud layer on the BOMEX sounding (Siebesma et al. 2003, moistened by 1.5 g/kg around 900 m), with
@@ -310,7 +315,8 @@ liquid_water_path(model) = (ρ = column_values(model.dynamics.reference_state.de
     end
     long = liquid_water_paths(300)
     short = liquid_water_paths(10)
-    @info "Liquid water path every 5 minutes (g/m²): Δt = 300 s $(round.(long, sigdigits = 3)), Δt = 10 s $(round.(short, sigdigits = 3))"
+    @info "Liquid water path every 5 minutes (g/m²): Δt = 300 s $(round.(long, sigdigits = 3)), " *
+          "Δt = 10 s $(round.(short, sigdigits = 3))"
     @test all(isfinite, long) && minimum(short) > 1
     @test abs(sum(long) - sum(short)) ≤ sum(short) / 20
 end

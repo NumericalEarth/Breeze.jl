@@ -25,16 +25,18 @@ budget_column(f::ZeroField, Nz) = zeros(Nz)
 budget_column(f, Nz) = budget_column(f)
 
 shoc_components(c) = (mixing_length = c.mixing_length, stability_functions = c.stability_functions,
-                             static_stability = c.static_stability, subgrid_distribution = c.subgrid_distribution)
+                      static_stability = c.static_stability, subgrid_distribution = c.subgrid_distribution)
 
 # A time scale of the moments for stability functions without a return-to-isotropy time scale
 struct EddyTurnoverTimeScale end
 Breeze.TurbulenceClosures.convert_eltype(::Type{FT}, time_scale::EddyTurnoverTimeScale) where FT = time_scale
-Breeze.TurbulenceClosures.moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::EddyTurnoverTimeScale, closure, velocities, closure_fields, e, ℓ, u) = ℓ / u
+Breeze.TurbulenceClosures.moment_time_scaleᶜᶜᶠ(i, j, k, grid, ::EddyTurnoverTimeScale, closure, velocities,
+                                               closure_fields, e, ℓ, u) = ℓ / u
 Breeze.TurbulenceClosures.third_moment_time_scale(::EddyTurnoverTimeScale, τ, ℓ, u, N²) = τ
 
 # A distribution that stores the water it distributes
-Breeze.TurbulenceClosures.stored_water_fields(grid, ::DoubleGaussian{EddyTurnoverTimeScale}) = (CenterField(grid), CenterField(grid))
+Breeze.TurbulenceClosures.stored_water_fields(grid, ::DoubleGaussian{EddyTurnoverTimeScale}) =
+    (CenterField(grid), CenterField(grid))
 
 # SHOC, SHOC with the whole shear production given to the TKE, and a distribution with the default mixing length and
 # stability functions, whose closure stores the squared shear and the water that it distributes
@@ -99,7 +101,7 @@ function closure_energy_conversions(model; water_densities = p3_water_densities(
         g * (1 - mixture_gas_constant(qᵣ[k], constants) * Tᵣ[k] / (mixture_gas_constant(q, constants) * T)))
 
     cf = model.closure_fields
-    cl = cf.subgrid_cloud.cloud
+    cloud = cf.subgrid_cloud.cloud
     θ = budget_column(model.formulation.potential_temperature_density) ./ ρ
     qᵛ, qˡ, qⁱ = map(ρq -> (ρq isa AbstractVector ? ρq : budget_column(ρq)) ./ ρ, water_densities)
     u = budget_column(model.velocities.u); v = budget_column(model.velocities.v)
@@ -117,19 +119,19 @@ function closure_energy_conversions(model; water_densities = p3_water_densities(
     Bᶠ = [-Kᶜ[f] * sum((β[f, s] + β[f-1, s]) / 2 * (φ[f, s] - φ[f-1, s]) for s in 1:4) / Δzᶠ[f-1] for f in 2:Nz]
     Pᶠ = [Kᵘ[f] * ((u[f] - u[f-1])^2 + (v[f] - v[f-1])^2) / Δzᶠ[f-1]^2 for f in 2:Nz]
 
-    B = budget_column(cl.B)
+    B = budget_column(cloud.B)
     floor = sqrt(floatmin(Float64))
     ωᴮ = -min.(0, B) ./ max.(e, floor)
     ε = (-budget_column(cf.Lᵉ) .- ωᴮ) .* e
 
     return (mean_kinetic_energy_loss = sum(ρᶠ .* Δzᶠ .* Pᶠ),
-            shear_production = sum(ρ .* Δzᶜ .* budget_column(cl.P)),
+            shear_production = sum(ρ .* Δzᶜ .* budget_column(cloud.P)),
             buoyancy_conversion = sum(ρᶠ .* Δzᶠ .* Bᶠ),
-            buoyancy_production = sum(ρ .* Δzᶜ .* (B .- budget_column(cl.Bᴸ))),
-            latent_production = sum(ρ .* Δzᶜ .* budget_column(cl.Bᴸ)),
-            latent_conversion = sum(ρᶠ .* Δzᶠ .* Kᶜ[2:Nz] .* budget_column(cl.ΔN²ᴸ)[2:Nz]),
+            buoyancy_production = sum(ρ .* Δzᶜ .* (B .- budget_column(cloud.Bᴸ))),
+            latent_production = sum(ρ .* Δzᶜ .* budget_column(cloud.Bᴸ)),
+            latent_conversion = sum(ρᶠ .* Δzᶠ .* Kᶜ[2:Nz] .* budget_column(cloud.ΔN²ᴸ)[2:Nz]),
             dissipation = sum(ρ .* Δzᶜ .* ε),
-            β = β, stored_β = hcat(budget_column(cl.b_θ), budget_column(cl.b_qᵛ), budget_column(cl.b_qˡ), budget_column(cl.b_qⁱ)))
+            β = β, stored_β = mapreduce(budget_column, hcat, (cloud.b_θ, cloud.b_qᵛ, cloud.b_qˡ, cloud.b_qⁱ)))
 end
 
 @testset "TKE conversions of the applied fluxes (rain = $rain, $path)" for rain in (false, true), path in (:shoc, :rational)
@@ -154,7 +156,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
     grid = model.grid
     Nz = size(grid, 3)
     cf = model.closure_fields
-    cl = cf.subgrid_cloud.cloud
+    cloud = cf.subgrid_cloud.cloud
     pre = cf.subgrid_cloud.presolve
     budget = cf.subgrid_cloud.budget
     μ = model.microphysical_fields
@@ -165,7 +167,8 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
     ΔKE = KE(budget_column(model.momentum.ρu), budget_column(model.momentum.ρv)) -
           KE(budget_column(pre.ρu), budget_column(pre.ρv))
 
-    β = hcat(budget_column(budget.stage_b_θ), budget_column(budget.stage_b_qᵛ), budget_column(budget.stage_b_qˡ), budget_column(budget.stage_b_qⁱ))
+    β = hcat(budget_column(budget.stage_b_θ), budget_column(budget.stage_b_qᵛ), budget_column(budget.stage_b_qˡ),
+             budget_column(budget.stage_b_qⁱ))
     Z = zeros(Nz, 4)
     for s in 1:4
         Z[1, s] = β[1, s] * (zᶜ[1] - zᶠ[1])
@@ -177,22 +180,27 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
                       budget_column(fields.ρqᶜˡ) .+ budget_column(fields.ρqʳ) .+ budget_column(fields.ρqʷⁱ),
                       budget_column(fields.ρqⁱ))
     after = ρφ(merge(Oceananigans.prognostic_fields(model), (; ρθ = model.formulation.potential_temperature_density)))
-    after[:, 1] .-= budget_column(cl.stage_combination) # the solves' change, without what θˡⁱ receives after them
+    after[:, 1] .-= budget_column(cloud.stage_combination) # the solves' change, without what θˡⁱ receives after them
     before = ρφ(pre)
     Δhᵈ = -sum(Δzᶜ .* sum(Z .* (after .- before), dims=2))
     Δhᵈ_rounding = eps(eltype(Z)) * sum(Δzᶜ .* sum(abs.(Z .* after) .+ abs.(Z .* before), dims=2))
 
     Δρe = sum(Δzᶜ .* (ρe .- budget_column(pre.ρe)))
     given_explicitly = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.given))
-    converted = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ) .+ budget_column(budget.stage_surface)))
+    Pᵖ = budget_column(budget.Pᵖ)
+    Bᵖ = budget_column(budget.Bᵖ)
+    converted = Δt * sum(ρ .* Δzᶜ .* (Pᵖ .+ Bᵖ .+ budget_column(budget.stage_surface)))
     dissipated = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.ε))
     shortfall = sum(Δzᶜ .* budget_column(budget.shortfall)) # paid by the internal energy instead of the TKE
     combination = sum(Δzᶜ .* budget_column(budget.combination)) # the kinetic energy the stage combination removed
-    solved = Δt * sum(ρ .* Δzᶜ .* (budget_column(budget.Pᵖ) .+ budget_column(budget.Bᵖ)))
+    solved = Δt * sum(ρ .* Δzᶜ .* (Pᵖ .+ Bᵖ))
     given_rate = sum(ρ .* Δzᶜ .* budget_column(budget.given))
     stage_state_rate = sum(ρ .* Δzᶜ .* budget_column(budget.stage_surface))
-    return (; ΔKE, Δhᵈ, Δhᵈ_rounding, Δρe, given_explicitly, converted, dissipated, shortfall, combination, solved, given_rate, stage_state_rate,
-            shear = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.Pᵖ)), buoyancy = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.Bᵖ)))
+    shear = Δt * sum(ρ .* Δzᶜ .* Pᵖ)
+    buoyancy = Δt * sum(ρ .* Δzᶜ .* Bᵖ)
+
+    return (; ΔKE, Δhᵈ, Δhᵈ_rounding, Δρe, given_explicitly, converted, dissipated, shortfall, combination, solved,
+            given_rate, stage_state_rate, shear, buoyancy)
 end
 
 @testset "TKE energy budget across the implicit solves (rain = $rain, surface fluxes = $surface_fluxes, $path)" for
@@ -304,7 +312,8 @@ end
         stages = []
         recorder = StageRecorder(model -> begin
             i = length(stages) + 1
-            budget = stage_energy_budget(model, d[i] * Δt; ρe = budget_column(model.tracers.ρe) .* budget_column(model.dynamics.reference_state.density))
+            ρe = budget_column(model.tracers.ρe) .* budget_column(model.dynamics.reference_state.density)
+            budget = stage_energy_budget(model, d[i] * Δt; ρe)
             exchange = d[i] * Δt * sum(ρ .* Δzᶜ .* column(stored.recombined_exchange))
             push!(stages, merge(budget, (; exchange)))
             push!(states, (ρu = column(model.momentum.ρu), ρv = column(model.momentum.ρv)))
@@ -359,10 +368,10 @@ end
         map(G -> fill!(parent(G), 0), model.timestepper.Gⁿ)
         Breeze.AtmosphereModels.compute_closure_tendencies!(model.timestepper.Gⁿ, model.closure_fields, model.closure, model)
     end
-    cl = shoc.closure_fields.subgrid_cloud.cloud
+    cloud = shoc.closure_fields.subgrid_cloud.cloud
     ρ = budget_column(shoc.dynamics.reference_state.density)
-    P = budget_column(cl.P)
-    ĉᵖΠ = budget_column(cl.ĉᵖΠ)
+    P = budget_column(cloud.P)
+    ĉᵖΠ = budget_column(cloud.ĉᵖΠ)
     Gᵉ(model) = budget_column(model.timestepper.Gⁿ.ρe)
     Gᶿ(model) = budget_column(model.timestepper.Gⁿ.ρθ)
     @test budget_column(shoc.tracers.ρe) == budget_column(whole.tracers.ρe)
@@ -380,7 +389,7 @@ end
 # The moist column of `moist_tke_column` on a 3-D grid with compressible dynamics, horizontally uniform, over the
 # discrete reference state (neutral, θ = 300 K), with a sheared wind, a moist layer and a TKE
 function compressible_moist_tke_column(; timestepper, path = :shoc_whole_shear, Nz = 24, H = 2400, FT = Float64,
-                                        closure = TKEBasedTurbulenceClosure(FT; minimum_tke = 4e-4, closure_paths[path]...))
+                                       closure = TKEBasedTurbulenceClosure(FT; minimum_tke = 4e-4, closure_paths[path]...))
     grid = RectilinearGrid(CPU(), FT; size = (2, 2, Nz), x = (0, 200), y = (0, 200), z = (0, H),
                            topology = (Periodic, Periodic, Bounded))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(); base_pressure = 1e5, standard_pressure = 1e5,
@@ -434,8 +443,8 @@ step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], �
         end)
         time_step!(model, Δt; callbacks = [recorder])
         @test length(stages) == s
-        cl = model.closure_fields.subgrid_cloud.cloud
-        @test all(==(d[s] * Δt), Array(interior(cl.stage_time_step)))   # the hooks ran, with the stage's interval
+        cloud = model.closure_fields.subgrid_cloud.cloud
+        @test all(==(d[s] * Δt), Array(interior(cloud.stage_time_step)))   # the hooks ran, with the stage's interval
         fields = Oceananigans.prognostic_fields(model)
         @test all(name -> all(isfinite, interior(fields[name])), keys(fields))
         # Vapor and cloud liquid take the closure's diffusivity in the scalars' solves, which run in 3-D too
@@ -452,7 +461,8 @@ end
 
 @testset "Closure fields built without a number of stages store none" begin
     grid = RectilinearGrid(default_arch; size=4, z=(0, 400), topology=(Flat, Flat, Bounded))
-    fields = Oceananigans.TurbulenceClosures.build_closure_fields(grid, Clock(grid), (:ρqᵛ, :ρe), (;), SimplifiedHigherOrderClosure())
+    fields = Oceananigans.TurbulenceClosures.build_closure_fields(grid, Clock(grid), (:ρqᵛ, :ρe), (;),
+                                                                  SimplifiedHigherOrderClosure())
     @test isnothing(fields.subgrid_cloud.stages)
     @test_throws ArgumentError Breeze.TurbulenceClosures.stored_stages(fields)
 end
@@ -482,10 +492,10 @@ stage_interval(ts, i) = (ts.α¹, ts.α², ts.α³)[i]
         heatings = Float64[]
         recorder = StageRecorder(model -> begin
             i = length(heatings) + 1
-            cl = model.closure_fields.subgrid_cloud.cloud
+            cloud = model.closure_fields.subgrid_cloud.cloud
             ε = budget_column(model.closure_fields.subgrid_cloud.budget.ε)
-            dissipative = stage_interval(model.timestepper, i) * Δt * sum(ρ .* Δzᶜ .* ε ./ budget_column(cl.ĉᵖΠ))
-            push!(heatings, dissipative + sum(Δzᶜ .* budget_column(cl.stage_combination)))
+            dissipative = stage_interval(model.timestepper, i) * Δt * sum(ρ .* Δzᶜ .* ε ./ budget_column(cloud.ĉᵖΠ))
+            push!(heatings, dissipative + sum(Δzᶜ .* budget_column(cloud.stage_combination)))
             push!(integrals, ρθ_integral())
         end)
         time_step!(model, Δt; callbacks = [recorder])

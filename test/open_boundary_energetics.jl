@@ -18,7 +18,8 @@ struct GrowingMomentum
 end
 
 @inline BoundaryConditions.getbc(ρU::GrowingMomentum, i::Integer, j::Integer, grid) = ρU.first_value
-@inline BoundaryConditions.getbc(ρU::GrowingMomentum, i::Integer, j::Integer, grid, clock, args...) = ρU.first_value * (1 + ρU.rate * clock.time)
+@inline BoundaryConditions.getbc(ρU::GrowingMomentum, i::Integer, j::Integer, grid, clock, args...) =
+    ρU.first_value * (1 + ρU.rate * clock.time)
 
 # A uniform flow without shear through a box, open with the momentum `(ρU, ρV)` at its sides or periodic
 function uniform_flow_box(timestepper, open_momentum = nothing)
@@ -28,8 +29,10 @@ function uniform_flow_box(timestepper, open_momentum = nothing)
     dynamics = timestepper === :SSPRungeKutta3 ? AnelasticDynamics(ReferenceState(grid; potential_temperature = 300)) :
                CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
     boundary_conditions = isnothing(open_momentum) ? NamedTuple() :
-        (ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(open_momentum[1]), east = NormalFlowBoundaryCondition(open_momentum[1])),
-         ρv = FieldBoundaryConditions(south = NormalFlowBoundaryCondition(open_momentum[2]), north = NormalFlowBoundaryCondition(open_momentum[2])))
+        (ρu = FieldBoundaryConditions(west = NormalFlowBoundaryCondition(open_momentum[1]),
+                                      east = NormalFlowBoundaryCondition(open_momentum[1])),
+         ρv = FieldBoundaryConditions(south = NormalFlowBoundaryCondition(open_momentum[2]),
+                                      north = NormalFlowBoundaryCondition(open_momentum[2])))
     return AtmosphereModel(grid; dynamics, boundary_conditions, timestepper, closure = SimplifiedHigherOrderClosure(Float64))
 end
 

@@ -718,7 +718,8 @@ end
 
 steep_bump(x, y) = 1000 * exp(-((x - 600)^2 + (y + 400)^2) / 2000^2)
 
-@testset "TKE closure with a subgrid distribution over steep terrain, $timestepper" for timestepper in (:AcousticRungeKutta3, :MultirateInfinitesimalStep)
+@testset "TKE closure with a subgrid distribution over steep terrain, $timestepper" for
+        timestepper in (:AcousticRungeKutta3, :MultirateInfinitesimalStep)
     function stepped_state(overwrite)
         model = substep_model(Float64, substep_grid(Float64, steep_bump); pairing = AdjointPressureFlux(),
                               vertical_update = ThreeSweepColumn(), timestepper, moist = true,
