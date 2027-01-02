@@ -139,8 +139,9 @@ column(field) = Array(interior(field))[1, 1, :]
             z = Array(znodes(grid, Center()))
             @test sign(sum(z .* q¹ .* Δz) - sum(z .* q⁰ .* Δz)) == sign(w)
 
-            # A full SSP-RK3 step composes three implicit solves over Δt, Δt / 4 and 2Δt / 3
-            model = upwind_column_model(closure)
+            # A full SSP-RK3 step composes three implicit solves over Δt, Δt / 4 and 2Δt / 3. The coefficients of a tuple
+            # are the sums of those of its closures
+            model = upwind_column_model((InertClosure(), closure))
             time_step!(model, Δt)
             S(α) = upwind_matrix(grid, ρ, w, α * Δt)
             q⁽¹⁾ = S(1) \ q⁰

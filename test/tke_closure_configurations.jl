@@ -60,6 +60,26 @@ end
     @test p.ℂʷ₂ == 7 && p.ℂᵍ₁ == 0.4
 end
 
+@testset "with_parameters replaces coefficients only" begin
+    for closure in (TKEBasedTurbulenceClosure(), SimplifiedHigherOrderClosure())
+        name = first(keys(closure_parameters(closure)))
+        rebuilt = with_parameters(closure; NamedTuple{(name,)}((0.3,))...)
+        @test typeof(rebuilt) == typeof(closure)
+        @test closure_parameters(rebuilt) == merge(closure_parameters(closure), NamedTuple{(name,)}((0.3,)))
+        @test with_parameters(closure) === closure
+        @test_throws ArgumentError with_parameters(closure; ℂ_not_a_coefficient = 1)
+    end
+end
+
+@testset "A boundary condition of its own keeps the diffusivity of the TKE apart" begin
+    grid = RectilinearGrid(default_arch; size = (4, 4), x = (0, 1), z = (0, 1), topology = (Bounded, Flat, Bounded))
+    west(value) = FieldBoundaryConditions(grid, (Center(), Center(), Face()); west = ValueBoundaryCondition(value))
+    bcs = (Kᵘ = west(1), Kᶜ = west(1), Kᵉ = west(2))
+    closure = SimplifiedHigherOrderClosure()
+    fields = Oceananigans.TurbulenceClosures.build_closure_fields(grid, nothing, (:ρθ, :ρqᵛ, :ρe), bcs, closure)
+    @test fields.Kᵉ !== fields.Kᶜ
+end
+
 # Only a P3 that condenses over the closure's distribution needs the statistics of the vapor excess stored
 @testset "P3 with prescribed statistics stores none of the closure's" begin
     p3(statistics) = P3Microphysics(; condensation = SubgridCondensation(statistics))

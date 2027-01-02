@@ -114,3 +114,22 @@ const maximum_argument_size = 24 * 1024
         end
     end
 end
+
+# Every launch of a kernel adapts the fields of the distribution, more than 32 with the subgrid condensation of P3. Plain
+# arrays, whose own adaptation is free, leave only the cost of the containers: the result itself and nothing on the way
+adapt_and_keep!(kept, ::Type{T}, fields) where T = (kept[] = adapt(T, fields); nothing)
+
+@testset "The fields of the distribution are adapted without intermediate allocations" begin
+    names = ntuple(n -> Symbol(:field, n), 48)
+    arrays = NamedTuple{names}(ntuple(n -> zeros(1, 1, 2), 48))
+    fields = TC.SubgridCloudFields(nothing, arrays, arrays, nothing, nothing, nothing)
+    kept = Ref(adapt(Array, fields))
+    adapt_and_keep!(kept, Array, fields)
+    @test (@allocated adapt_and_keep!(kept, Array, fields)) < 2 * sizeof(fields)
+    @test kept[].cloud === arrays
+end
+
+# The closure of a column is rebuilt in GPU kernels, which cannot throw: the width is checked only where it is given
+@testset "The clipping of an assumed PDF is adapted without a check of its width" begin
+    @test adapt(nothing, TC.SmoothClipping{Float32}(-1.0f0)).width == -1.0f0
+end
