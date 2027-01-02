@@ -12,7 +12,8 @@ Differences from E3SM and combinations of coefficients that the closure cannot t
 - The buoyancy production of the TKE is the downgradient flux `-Kᶜ N²` of the static stability (with the latent
   and surface parts of `AppliedFluxEnergetics`), not the buoyancy flux of the assumed PDF: the PDF's `w′θᵛ′` and
   `w′qˡ′`, from which E3SM takes the TKE budget, are not stored.
-- The bounds of the assumed PDF are smooth ([`SmoothClipping`](@ref)) where E3SM takes a `min` and a `max`.
+- The bounds of the assumed PDF are smooth ([`SmoothClipping`](@ref Breeze.TurbulenceClosures.SmoothClipping)) where
+  E3SM takes a `min` and a `max`.
 - The share of the skewness of `w` that `qᵗ` takes is a smooth function of the distance of the components, in place
   of a linear ramp between the normalized distances 0.2 and 0.4.
 - The third moment of `w` saturates toward its bound along an odd quintic polynomial; E3SM sets it to 0.02 m³ s⁻³
