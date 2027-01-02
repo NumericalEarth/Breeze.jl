@@ -33,10 +33,13 @@ $(TYPEDEF)
 
 The subgrid distribution of θˡⁱ, qᵗ and w of [`TKEBasedTurbulenceClosure`](@ref) (`subgrid_distribution`): the
 second moments, the third moment and its limiter and the assumed PDF, evaluated on the mixing length, turbulent
-kinetic energy, diffusivities and static stability of the closure. The PDF condenses with the thermodynamics of
-the model, on the phase of the condensate of the water it distributes (`condensate_phase_equilibrium`): liquid, or
-liquid and ice for mixed-phase saturation adjustment. With P3 the distributed water is the vapor and the cloud
-liquid, which condenses over liquid; P3's ice enters through its relaxation rate and the saturation excess over ice.
+kinetic energy, diffusivities and static stability of the closure.
+
+The PDF condenses with the thermodynamics of the model. With saturation adjustment it distributes all of the water,
+which condenses to liquid, or to liquid and ice if the adjustment is mixed-phase. A scheme with prognostic cloud liquid
+(P3, `NonEquilibriumCloudFormation`) distributes its vapor and cloud liquid, which condense over liquid. The ice of
+such a scheme is not in the PDF: it is not in equilibrium with the vapor, and enters through its phase relaxation rate
+(`AtmosphereModels.phase_relaxation_rates`) and the saturation excess over ice.
 """
 struct DoubleGaussian{TS, SM, TM, SB, SK, PDF, VT, VS, TT, FT}
     time_scale :: TS

@@ -157,8 +157,7 @@ feedback on the saturation already included). `𝒰` is the thermodynamic state 
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 Return `(; ωˡ, ωᵈⁱ, ωʷⁱ)` [s⁻¹]: the phase relaxation rate ``ωˡ`` of the condensate in the water that a subgrid
-distribution distributes (the equilibrium condensate of `condensate_phase_equilibrium`: cloud liquid, or the
-condensate of a saturation adjustment), and those of the condensate outside it, which fills the cell: ``ωᵈⁱ`` of
+distribution distributes (cloud liquid, or the condensate of a saturation adjustment), and those of the condensate outside it, which fills the cell: ``ωᵈⁱ`` of
 the ice, on which vapor deposits at saturation over ice (the dry ice of P3 and the ice of non-equilibrium cloud
 formation), and ``ωʷⁱ`` of the liquid on ice, on which vapor condenses at saturation over liquid (P3's liquid coating
 of ice). Their sum is [`phase_relaxation_rate`](@ref). The default is `ωˡ = phase_relaxation_rate(...)` and

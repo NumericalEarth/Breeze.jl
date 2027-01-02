@@ -248,7 +248,9 @@ function applied_flux_state(model)
             microphysics = model.microphysics,
             microphysical_fields = model.microphysical_fields,
             constants = model.thermodynamic_constants,
-            phase_equilibrium = condensate_phase_equilibrium(model.microphysics),
+            # The distributed water is the vapor and the cloud liquid of a scheme with prognostic cloud liquid (P3,
+            # non-equilibrium cloud formation), which condenses over liquid
+            phase_equilibrium = microphysics_phase_equilibrium(model.microphysics),
             stored_water = nothing)
 end
 

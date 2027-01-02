@@ -47,6 +47,10 @@ end
     @test closure.static_stability isa SaturationWeightedStaticStability
     @test_throws ArgumentError SimplifiedHigherOrderClosure(stability_functions = ConstantStabilityFunctions())
 
+    # The closure distributes the vapor and cloud liquid of P3, which condense over liquid; P3's ice is not distributed
+    model = trade_cumulus_column(SimplifiedHigherOrderClosure())
+    @test Breeze.TurbulenceClosures.applied_flux_state(model).phase_equilibrium === WarmPhaseEquilibrium()
+
     # The published coefficients of shoc.F90
     p = closure_parameters(SimplifiedHigherOrderClosure())
     @test p.ℂᶜ == 0.1 && p.ℂᵘ == 0.1 && p.ℂᴾ == 0.1
@@ -178,6 +182,7 @@ end
     s = Breeze.TurbulenceClosures.applied_flux_state(model)
     rates = Breeze.TurbulenceClosures.stored_phase_relaxation_rates(cloud, 1, 1, 20, model.grid, s)
     @test rates.ωˡ > 0 && (rates.ωᵈⁱ > 0) == ice
+    @test s.phase_equilibrium === WarmPhaseEquilibrium()
 end
 
 #####

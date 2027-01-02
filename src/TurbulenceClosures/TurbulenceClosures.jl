@@ -83,7 +83,7 @@ using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractio
                               precipitating_mass_fraction, standard_score, copy_parent!, distributed_condensate,
                               distributed_condensate_fractions, AllCondensate, PrognosticCloudLiquid
 using Breeze.CompressibleEquations: CompressibleDynamics
-using Breeze.AtmosphereModels.Diagnostics: microphysics_phase_equilibrium, condensate_phase_equilibrium
+using Breeze.AtmosphereModels.Diagnostics: microphysics_phase_equilibrium
 using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant, saturation_specific_humidity,
                              equilibrated_surface, absolute_zero_latent_heat, specific_heat_difference,
                              vapor_equivalent_heat_capacity, vapor_equivalent_gas_constant, MoistureMassFractions
