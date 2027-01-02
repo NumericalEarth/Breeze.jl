@@ -2,7 +2,7 @@
 # Visit https://bit.ly/cffinit to generate yours today!
 
 cff-version: 1.2.0
-title: Breeze.jl
+title: 'Breeze.jl: Fast and friendly Julia software for atmospheric fluid dynamics on CPUs and GPUs'
 message: >
   If you use Breeze.jl in your research, teaching, or for
   fun, please cite it using the metadata below.
@@ -38,6 +38,16 @@ identifiers:
     description: The concept DOI of the work
 repository-code: 'https://github.com/NumericalEarth/Breeze.jl'
 url: 'https://github.com/NumericalEarth/Breeze.jl'
+abstract: >
+  Breeze.jl is a Julia package for simulating atmospheric
+  flows and weather phenomena, such as clouds and hurricanes,
+  on both CPUs and GPUs. Built on Oceananigans.jl, Breeze.jl
+  extends its grids, solvers, and advection schemes with
+  atmospheric dynamics, thermodynamics, microphysics, and
+  radiation. Features include anelastic and compressible
+  dynamics, terrain-following coordinates, bulk cloud
+  microphysics schemes, radiative transfer, and turbulence
+  closures for large-eddy simulation.
 keywords:
   - atmospheric modelling
   - large-eddy simulation
