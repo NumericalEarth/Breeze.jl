@@ -1,7 +1,8 @@
 using Breeze.AtmosphereModels: thermodynamic_density_name, dynamics_prognostic_fields, SplitScalarTendencies,
                                moisture_prognostic_name, microphysical_velocities, nonadvective_scalar_tendency,
                                div_ρUc, advective_tendency_storage, launch_split_scalar_tendency!,
-                               scalar_advective_tendency, specific_scalar_fields, explicit_vertical_velocityᶜᶜᶠ
+                               scalar_advective_tendency, specific_scalar_fields, explicit_vertical_velocityᶜᶜᶠ,
+                               StageRecombination
 using Breeze.CompressibleEquations: compute_linearized_thermodynamic_flux_divergence!,
                                     StageEntryForceRemainder, stage_entry_force_remainder,
                                     step_start_force_state, store_step_start_force_state!,
@@ -99,6 +100,11 @@ tendency build, including its `TendencyCallsite` callbacks, runs at the start of
 its `Δt` is known. Both modes are described in the
 [Compressible dynamics](@ref Compressible-section) section of the documentation.
 
+With `AnelasticDynamics` on a single-column grid (`topology = (Flat, Flat, Bounded)`) there is no
+fast tendency: no substepper is built and every stage is the slow method's stage alone, with the
+start states, forcing weights, stage intervals and vertically implicit solves of the method with
+acoustic substepping (see `single_column_multirate_infinitesimal_step.jl`).
+
 `moisture_forcing_names` names the moisture and condensate densities, whose tendencies the loop's
 pressure ramps with; `AtmosphereModel` provides them. With `nothing`, the time stepper cannot tell
 them from the other scalars, and keeps a field for every prognostic that the loop does not advance
@@ -108,6 +114,10 @@ by continuity or momentum. The step is the same either way.
 `β` is not diagonal, their advective tendencies each take a field of their own, as the moisture and
 condensate densities' do, because the microphysical sink budgets read them when the microphysical
 sources are added (`AtmosphereModels.separate_stage_tendencies`).
+
+`unroll_stages = true` keeps an integer index for every stage on `ReactantState`, where the stages are
+otherwise traced as one loop. `AtmosphereModel` sets it for a model with a component that treats each
+stage by itself (`AtmosphereModels.uses_earlier_stages`).
 
 `Gⁿ` and `U⁰` are the tendency storage and the storage the first start states are formed from,
 allocated by default. Passing them shares the storage of another time stepper, as the
@@ -137,6 +147,7 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
                                     post_loop_scalar_tendencies = true,
                                     moisture_forcing_names = nothing,
                                     microphysical_names = (),
+                                    unroll_stages = false,
                                     Gⁿ = map(similar, prognostic_fields),
                                     U⁰ = map(similar, prognostic_fields),
                                     rounding = RoundToNearest())
@@ -147,7 +158,8 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     s = number_of_stages(tableau)
     s ≥ 3 || throw(ArgumentError("MultirateInfinitesimalStep needs at least three stages; got $s."))
 
-    substepper = build_acoustic_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
+    substepper = multirate_substepper(grid, dynamics, prognostic_fields; cache_advecting_state)
+    post_loop_scalar_tendencies = multirate_post_loop_scalar_tendencies(substepper, post_loop_scalar_tendencies)
 
     weights = slow_stage_weights(tableau)
     storage = stage_storage_from_weights(weights)
@@ -173,16 +185,26 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     residual = recombines_stage_increments(tableau) ? stage_residual_storage(grid, dynamics, substepper) : nothing
     transport_mass_fluxes = transport_mass_flux_storage(scalar_tendencies, grid, tableau)
 
-    return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver, substepper,
-                                      rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
-                                      transport_density_accumulator_storage(storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
-                                      Ref(stage_ref_value(arch, storage, rounding, stage)))
+    transport_density = transport_density_accumulator_storage(substepper, storage, grid, U⁰, fold, s)
+    stage_ref = Ref(unroll_stages ? stage : stage_ref_value(arch, storage, rounding, substepper, stage))
+
+    return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver,
+                                      substepper, rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
+                                      transport_density, residual, transport_mass_fluxes, stage_ref)
 end
+
+# The substepper of the fast tendency (see `single_column_multirate_infinitesimal_step.jl` for
+# the dynamics that have none).
+multirate_substepper(grid, dynamics, prognostic_fields; kw...) =
+    build_acoustic_substepper(grid, dynamics, prognostic_fields; kw...)
+
+multirate_post_loop_scalar_tendencies(substepper, post_loop_scalar_tendencies) = post_loop_scalar_tendencies
 
 # The stage stored in the `stage` ref. Its times have the type of the clock's `last_Δt`, a device
 # number on ReactantState, so a traced outer `Δt` can update the ref inside `@trace`; ReactantState
 # also stores the index and blend weight of a rolled stage loop as device numbers.
-stage_ref_value(arch, storage, rounding, stage) = stage
+# A single column, which has no substepper, unrolls its stages.
+stage_ref_value(arch, storage, rounding, substepper, stage) = stage
 
 #####
 ##### Storage layouts
@@ -268,6 +290,13 @@ end
 # stage 1 is assembled and read when stage 2 is, just before the dry density's assembly keeps ΔY₁
 # in `U⁰`, which nothing uses until then when the dry density forms its increments in the
 # assembly. So the two share storage.
+transport_density_accumulator_storage(substepper, storage, grid, U⁰, fold, s) =
+    transport_density_accumulator_storage(storage, grid, U⁰, fold, s)
+
+# The accumulators of the transport density tendency of stages 2 to s. Stage 2's is written when
+# stage 1 is assembled and read when stage 2 is, just before the dry density's assembly keeps ΔY₁
+# in `U⁰`, which nothing uses until then when the dry density forms its increments in the
+# assembly. So the two share storage.
 function transport_density_accumulator_storage(::AccumulatorStorage, grid, U⁰, fold, s)
     second = fold ? U⁰.ρᵈ : CenterField(grid)
     return (second, ntuple(_ -> CenterField(grid), s - 2)...)
@@ -343,6 +372,10 @@ residuals_share_perturbation_storage(grid, dynamics) =
     all(T -> T === Periodic || T === Flat, topology(grid)[1:2])
 
 residuals_share_perturbation_storage(grid, ::TerrainCompressibleDynamics) = false
+
+# Without an acoustic loop nothing writes the rounding error of a stage's recovered state, which
+# the next stage's increment reads: every start state is rounded as the scalars' are instead.
+stage_residual_storage(grid, dynamics, ::Nothing) = nothing
 
 # The residual field of prognostic `name`, or `nothing` for a field that carries none: the moisture,
 # microphysical and tracer fields, and every field of a tableau that recombines no increments.
@@ -535,7 +568,32 @@ AtmosphereModels.adiabatic_twin_timestepper(ts::MultirateInfinitesimalStep, ::Sp
 
 const MultirateAcousticModel = AtmosphereModel{<:CompressibleDynamics, <:Any, <:Any, <:MultirateInfinitesimalStep}
 
-@inline final_stage_increment(ts::MultirateInfinitesimalStep) = (c = ts.tableau.c; c[end] - c[end-1])
+#####
+##### What the closure is told about the stage
+#####
+
+AtmosphereModels.stage_count(ts::MultirateInfinitesimalStep) = number_of_stages(ts.tableau)
+
+function stage_recombination(ts::MultirateInfinitesimalStep)
+    i = ts.stage[].index
+    (; β, d) = ts.tableau
+    tendency_weights = ntuple(j -> β[i, j] / d[i], i)
+    return StageRecombination(i, length(d), tendency_weights)
+end
+
+# Before the stage's forcing is assembled, with Yᵢ₋₁ still in the prognostic fields. Only the stages of a model that
+# `uses_earlier_stages` have an integer index (see `unroll_stages`).
+function closure_before_acoustic_stage!(ts::MultirateInfinitesimalStep, model, Δt_stage)
+    AtmosphereModels.uses_earlier_stages(model.closure) || return nothing
+    closure_before_stage_combination!(model.closure_fields, model.closure, model, Δt_stage, stage_recombination(ts))
+    return nothing
+end
+
+@inline function final_stage_increment(ts::MultirateInfinitesimalStep)
+    c = ts.tableau.c
+    s = length(c)
+    return s == 1 ? c[1] : c[s] - c[s-1]
+end
 
 #####
 ##### Stage assembly
@@ -826,11 +884,11 @@ struct StageStartState{T, U, Z, R, K} <: AbstractArray{T, 3}
     offset :: Z
     weight :: T
     rounding :: R
-    key :: K
+    key :: K  # the key of `rounding_key`: a `UInt32`, or the Philox counter of `StochasticRounding`
 end
 
 Adapt.adapt_structure(to, s::StageStartState) =
-    StageStartState(adapt(to, s.Uⁿ), adapt(to, s.offset), adapt(to, s.weight), s.rounding, s.key)
+    StageStartState(adapt(to, s.Uⁿ), adapt(to, s.offset), adapt(to, s.weight), s.rounding, adapt(to, s.key))
 
 Base.size(s::StageStartState) = size(s.Uⁿ)
 
@@ -1888,14 +1946,18 @@ function prepare_multirate_step!(model, Δt, callbacks)
     return maybe_prepare_first_time_step!(model, Δt, callbacks)
 end
 
-function OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt; callbacks=[])
+OceananigansTimeSteppers.time_step!(model::MultirateAcousticModel, Δt; callbacks=[]) =
+    multirate_time_step!(model.timestepper.stage[], model, Δt, callbacks)
 
+# The type of the stage decides how the stages are traced: one by one, or as one loop over a traced index
+# (see `BreezeReactantExt`)
+function multirate_time_step!(::MultirateStage, model, Δt, callbacks)
     prepare_multirate_step!(model, Δt, callbacks)
 
     ts = model.timestepper
     (; c, d) = ts.tableau
     s = length(d)
-    tⁿ⁺¹ = model.clock.time + Δt
+    tⁿ⁺¹ = next_time(model.clock, Δt)
 
     store_outer_step_state!(ts, model)
     store_step_start_state!(ts.step_start, model)

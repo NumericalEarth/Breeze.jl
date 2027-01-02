@@ -1223,10 +1223,13 @@ are not.
   corrected this way at all. In the radiative-convective equilibrium simulation mentioned
   above, numerical mixing of ``θˡⁱ`` creates about 3 W m⁻² and subgrid mixing about 0.5 W m⁻².
 
-- **Dissipative heating.** Breeze omits ``ε`` in every formulation: the kinetic energy that the
-  advection scheme and the closure dissipate is not returned as heat. In a statistically steady
+- **Dissipative heating.** Breeze does not return the kinetic energy that the advection scheme
+  dissipates as heat, nor, in general, that of the closure. In a statistically steady
   state this loses the buoyancy work, 1–2 W m⁻² in the same simulation, from every
-  thermodynamic variable alike.
+  thermodynamic variable alike. The exception is [`TKEBasedTurbulenceClosure`](@ref) with a
+  `subgrid_distribution`, as in [`SimplifiedHigherOrderClosure`](@ref): it takes the TKE production
+  from the applied fluxes and returns its dissipation as heat, which has been tested only in
+  single-column and idealized setups. The default closure has no `subgrid_distribution`.
 
 Discretely, the expansion source uses a cell-centered vertical velocity while advection is in
 flux form, so the two do not cancel to machine precision in a closed domain; in a closed

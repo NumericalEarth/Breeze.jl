@@ -7,21 +7,21 @@ struct FlatauPolynomial{FT}
     ice_tail :: NTuple{2, FT}
 end
 
-function Base.summary(fp::FlatauPolynomial{FT}) where FT
+function Base.summary(polynomial::FlatauPolynomial{FT}) where FT
     return string("FlatauPolynomial{", FT, "}(",
-                  "Tᵣ=", prettysummary(fp.reference_temperature), ", ",
-                  "order=", length(fp.liquid_coefficients) - 1, ")")
+                  "Tᵣ=", prettysummary(polynomial.reference_temperature), ", ",
+                  "order=", length(polynomial.liquid_coefficients) - 1, ")")
 end
 
-Base.show(io::IO, fp::FlatauPolynomial) = print(io, summary(fp))
+Base.show(io::IO, polynomial::FlatauPolynomial) = print(io, summary(polynomial))
 
-function Adapt.adapt_structure(to, fp::FlatauPolynomial)
-    liquid = adapt(to, fp.liquid_coefficients)
-    ice = adapt(to, fp.ice_coefficients)
-    Tᵣ = adapt(to, fp.reference_temperature)
-    δT = adapt(to, fp.minimum_temperature_offset)
-    liquid_tail = adapt(to, fp.liquid_tail)
-    ice_tail = adapt(to, fp.ice_tail)
+function Adapt.adapt_structure(to, polynomial::FlatauPolynomial)
+    liquid = adapt(to, polynomial.liquid_coefficients)
+    ice = adapt(to, polynomial.ice_coefficients)
+    Tᵣ = adapt(to, polynomial.reference_temperature)
+    δT = adapt(to, polynomial.minimum_temperature_offset)
+    liquid_tail = adapt(to, polynomial.liquid_tail)
+    ice_tail = adapt(to, polynomial.ice_tail)
     FT = typeof(Tᵣ)
     return FlatauPolynomial{FT}(liquid, ice, Tᵣ, δT, liquid_tail, ice_tail)
 end
@@ -102,12 +102,11 @@ end
 # in `FT`, as evaluated above Tₘ, so that pᵛ⁺ stays continuous; b is computed in Float64, so that the
 # tail does not compound the error in the slope as T falls.
 function flatau_tail(FT, coefficients, Tᵣ, δT)
-    xₘ = - δT
-    pₘ = evalpoly(xₘ, map(c -> convert(FT, c), coefficients))
+    pₘ = evalpoly(-δT, map(c -> convert(FT, c), coefficients))
     a = map(Float64, coefficients)
-    x64 = Float64(xₘ)
+    ΔTₘ = - Float64(δT)
     derivative_coefficients = ntuple(n -> n * a[n+1], length(a) - 1)
-    b = (Float64(Tᵣ) + x64)^2 * evalpoly(x64, derivative_coefficients) / evalpoly(x64, a)
+    b = (Float64(Tᵣ) + ΔTₘ)^2 * evalpoly(ΔTₘ, derivative_coefficients) / evalpoly(ΔTₘ, a)
     return (pₘ, convert(FT, b))
 end
 
@@ -119,18 +118,18 @@ for saturation vapor pressure calculations.
 """
 const FlatauPolynomialThermodynamicConstants{FT, C, I, FP<:FlatauPolynomial} = ThermodynamicConstants{FT, C, I, FP}
 
-# The polynomial `coefficients` in x = T - Tᵣ above Tₘ = Tᵣ - δT, and below Tₘ the
+# The polynomial `coefficients` in ΔT = T - Tᵣ above Tₘ = Tᵣ - δT, and below Tₘ the
 # Clausius–Clapeyron `tail` pₘ exp[b (1/Tₘ - 1/T)] (see `flatau_tail`). Both are evaluated and
 # `ifelse` selects one, so the function has no branch on the temperature (GPU kernels, Reactant
 # tracing, AD). The tail's argument is clamped at Tₘ above Tₘ, where its value is discarded.
-@inline function flatau_saturation_vapor_pressure(T, fp, coefficients, (pₘ, b))
-    x = T - fp.reference_temperature
-    xₘ = - fp.minimum_temperature_offset
-    Tₘ = fp.reference_temperature + xₘ
+@inline function flatau_saturation_vapor_pressure(T, polynomial, coefficients, (pₘ, b))
+    ΔT = T - polynomial.reference_temperature
+    ΔTₘ = - polynomial.minimum_temperature_offset
+    Tₘ = polynomial.reference_temperature + ΔTₘ
     Tᵗ = min(T, Tₘ)
-    polynomial = evalpoly(x, coefficients)
-    tail = pₘ * exp(b * (1 / Tₘ - 1 / Tᵗ))
-    return ifelse(x >= xₘ, polynomial, tail)
+    pᵛ⁺ = evalpoly(ΔT, coefficients)
+    pᵛ⁺ᵗ = pₘ * exp(b * (1 / Tₘ - 1 / Tᵗ))
+    return ifelse(ΔT >= ΔTₘ, pᵛ⁺, pᵛ⁺ᵗ)
 end
 
 """
@@ -140,8 +139,8 @@ Compute the saturation vapor pressure over a planar liquid surface from the
 Flatau et al. (1992) eighth-order polynomial in ``T - Tᵣ``.
 """
 @inline function saturation_vapor_pressure(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarLiquidSurface)
-    fp = constants.saturation_vapor_pressure
-    return flatau_saturation_vapor_pressure(T, fp, fp.liquid_coefficients, fp.liquid_tail)
+    polynomial = constants.saturation_vapor_pressure
+    return flatau_saturation_vapor_pressure(T, polynomial, polynomial.liquid_coefficients, polynomial.liquid_tail)
 end
 
 """
@@ -151,8 +150,8 @@ Compute the saturation vapor pressure over a planar ice surface from the
 Flatau et al. (1992) eighth-order polynomial in ``T - Tᵣ``.
 """
 @inline function saturation_vapor_pressure(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarIceSurface)
-    fp = constants.saturation_vapor_pressure
-    return flatau_saturation_vapor_pressure(T, fp, fp.ice_coefficients, fp.ice_tail)
+    polynomial = constants.saturation_vapor_pressure
+    return flatau_saturation_vapor_pressure(T, polynomial, polynomial.ice_coefficients, polynomial.ice_tail)
 end
 
 """
@@ -166,4 +165,45 @@ interpolating the liquid and ice Flatau polynomials by `liquid_fraction`.
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
     λ = surface.liquid_fraction
     return λ * pᵛ⁺ˡ + (1 - λ) * pᵛ⁺ⁱ
+end
+
+# ∂ ln pᵛ⁺ / ∂T of `flatau_saturation_vapor_pressure`: above Tₘ = Tᵣ - δT the derivative of the polynomial with
+# `coefficients` over its value, and below Tₘ the slope b / T² of the Clausius–Clapeyron `tail`
+# pₘ exp[b (1/Tₘ - 1/T)] (see `flatau_tail`). Both are evaluated, each with its argument clamped at Tₘ.
+@inline function flatau_∂ln_pᵛ⁺_∂T(T, polynomial, coefficients, (pₘ, b))
+    ΔT = T - polynomial.reference_temperature
+    ΔTₘ = - polynomial.minimum_temperature_offset
+    Tₘ = polynomial.reference_temperature + ΔTₘ
+    ΔTᵖ = max(ΔT, ΔTₘ)
+    Tᵗ = min(T, Tₘ)
+    derivative_coefficients = ntuple(n -> n * coefficients[n + 1], Val(length(coefficients) - 1))
+    ∂ln_pᵛ⁺∂T = evalpoly(ΔTᵖ, derivative_coefficients) / evalpoly(ΔTᵖ, coefficients)
+    ∂ln_pᵛ⁺ᵗ∂T = b / Tᵗ^2
+    return ifelse(ΔT >= ΔTₘ, ∂ln_pᵛ⁺∂T, ∂ln_pᵛ⁺ᵗ∂T)
+end
+
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarLiquidSurface)
+    polynomial = constants.saturation_vapor_pressure
+    return flatau_∂ln_pᵛ⁺_∂T(T, polynomial, polynomial.liquid_coefficients, polynomial.liquid_tail)
+end
+
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::FlatauPolynomialThermodynamicConstants, ::PlanarIceSurface)
+    polynomial = constants.saturation_vapor_pressure
+    return flatau_∂ln_pᵛ⁺_∂T(T, polynomial, polynomial.ice_coefficients, polynomial.ice_tail)
+end
+
+# The mixed-phase surface interpolates the pressures linearly in the liquid fraction λ
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::FlatauPolynomialThermodynamicConstants, surface::PlanarMixedPhaseSurface)
+    pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    ∂ln_pᵛ⁺ˡ∂T = ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface())
+    ∂ln_pᵛ⁺ⁱ∂T = ∂ln_pᵛ⁺_∂T(T, constants, PlanarIceSurface())
+    λ = surface.liquid_fraction
+    return (λ * pᵛ⁺ˡ * ∂ln_pᵛ⁺ˡ∂T + (1 - λ) * pᵛ⁺ⁱ * ∂ln_pᵛ⁺ⁱ∂T) / (λ * pᵛ⁺ˡ + (1 - λ) * pᵛ⁺ⁱ)
+end
+
+@inline function ∂ln_pᵛ⁺_∂λ(T, constants::FlatauPolynomialThermodynamicConstants, surface)
+    pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
+    pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
+    return (pᵛ⁺ˡ - pᵛ⁺ⁱ) / saturation_vapor_pressure(T, constants, surface)
 end

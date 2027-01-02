@@ -150,3 +150,21 @@ end
 
     return g * (A * (∂z_lnθ + ℒ / (cᵖᵈ * Tᶠ) * ∂z_rˢ) - ∂z_rᵗ)
 end
+
+"""
+$(TYPEDEF)
+
+The static stability ``N² = (1 - aᴺ) N²ᵈ + aᴺ N²⁺`` of the dry and the saturated stratification, with the saturated
+fraction ``aᴺ`` of the subgrid distribution of the closure (`fraction`, a [`CondensateFluxFraction`](@ref)).
+"""
+struct SaturationWeightedStaticStability{M}
+    fraction :: M
+end
+
+Adapt.adapt_structure(to, ss::SaturationWeightedStaticStability) = SaturationWeightedStaticStability(adapt(to, ss.fraction))
+
+Base.summary(::SaturationWeightedStaticStability) = "SaturationWeightedStaticStability"
+Base.show(io::IO, ss::SaturationWeightedStaticStability) = print(io, summary(ss), "(", ss.fraction, ")")
+
+@inline static_stabilityᶜᶜᶠ(i, j, k, grid, static_stability, buoyancy, tracers, closure_fields) =
+    static_stabilityᶜᶜᶠ(i, j, k, grid, static_stability, buoyancy, tracers)

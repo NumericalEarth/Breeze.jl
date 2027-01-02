@@ -213,9 +213,9 @@ end
 
     𝒰ᵃ = with_moisture(𝒰, MoistureMassFractions(qᵛ, qˡ, q.ice))
     T = temperature(𝒰ᵃ, constants)
-    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰ᵃ, constants), constants, PlanarLiquidSurface())
+    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰ᵃ, constants, T), constants, PlanarLiquidSurface())
     initial = qᵛ - qᵛ⁺ˡ
-    forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, vaporization_latent_heat(constants, T), T,
+    forcing = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T,
                                             air_pressure(𝒰ᵃ, constants), inputs.temperature_tendency,
                                             inputs.pressure_tendency, constants, arithmetic)
     return @withmath arithmetic ρ * ifelse(known, (final - initial) / Δt + forcing, rates.prognostic_vapor_excess_tendency)
@@ -871,11 +871,10 @@ end
     Δqᵛ, Δtᶠ = liquid_relaxation_stage_offset(GridLiquidRelaxationStage(i, j, k, G, stage), ρ, p3.arithmetic)
     T = saturation.T
     qᵛ⁺ˡ = saturation.qᵛ⁺ˡ
-    Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
-    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
     P = air_pressure(𝒰, constants, T)
-    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, states.temperature_tendency,
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, P, states.temperature_tendency,
                                        states.pressure_tendency, constants, p3.arithmetic)
     return ξˡ * Δqᵛ + Δtᶠ * Aˡ
 end
@@ -982,10 +981,16 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
             μ, model.formulation, model.dynamics, grid,
             model.thermodynamic_constants, p3, ρ_field,
             model.velocities,
-            subgrid_supersaturation_fields(p3.condensation, model), model.temperature)
+            subgrid_supersaturation_fields(p3.condensation, model; specific_tracers=true), model.temperature)
 
     return nothing
 end
+
+#####
+##### Condensation over the subgrid distribution of the turbulence closure
+#####
+
+AM.has_subgrid_condensation(p3::P3) = AM.has_subgrid_condensation(p3.condensation)
 
 #####
 ##### Phase relaxation rate (see `AtmosphereModels.phase_relaxation_rate`)
@@ -995,6 +1000,15 @@ end
     ρ = density(𝒰, constants)
     ℳ = p3_relaxation_microphysical_state(i, j, k, p3, μ, ρ)
     return p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants).ωᶜ
+end
+
+# The distributed condensate of P3 is its cloud liquid, ωˡ; outside it, filling the cell, vapor deposits on its dry ice,
+# ωᵈⁱ, and condenses on the liquid coating of its ice, ωʷⁱ.
+@inline function AM.phase_relaxation_rates(i, j, k, grid, p3::P3, μ, 𝒰, constants)
+    ρ = density(𝒰, constants)
+    ℳ = p3_relaxation_microphysical_state(i, j, k, p3, μ, ρ)
+    ω = p3_phase_relaxation_rates(p3, ρ, ℳ, 𝒰, constants)
+    return (; ωˡ = ω.ωˡ, ωᵈⁱ = ω.ωᵈⁱ, ωʷⁱ = ω.ωʷⁱ)
 end
 
 # The microphysical state that the phase relaxation rate reads, at density ρ (no velocities).

@@ -79,7 +79,7 @@ Cap vapor sinks and sources against the moist-adiabatic saturation-adjustment
 budget.
 
 Defining the liquid saturation-adjustment increment `δqˡ = (qᵛ - qᵛ⁺ˡ + Aˡ τ) / ξˡ` with
-the moist-static feedback factor `ξˡ = 1 + ℒˡ² qᵛ⁺ˡ / (cᵖᵈ Rᵛ T²)`, where
+the moist-static feedback factor `ξˡ = 1 + ℒˡ (∂qᵛ⁺ˡ/∂T) / cᵖᵈ`, where
 `Aˡ = -∂ₜqᵛ⁺ˡ` is the external forcing (see `external_vapor_excess_forcing`) and
 `τ = sink_timescale`, the sink limiting timescale of the process rates (not the time step):
 
@@ -137,14 +137,13 @@ end
                                           qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
                                           temperature_tendency, pressure_tendency, ::Nothing, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
-    Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
-    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
 
     # Liquid-phase saturation-adjustment caps. In the SCF=1 limit the condensation
     # and evaporation budgets collapse to the same signed increment `δqˡ`;
     # condensation sees the positive part, evaporation the negative part.
-    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, temperature_tendency,
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, P, temperature_tendency,
                                        pressure_tendency, constants, arithmetic)
     δqˡ = @withmath arithmetic (qᵛ - qᵛ⁺ˡ + Aˡ * sink_timescale) / ξˡ
     condensation_capacity = max(0, δqˡ)
@@ -181,11 +180,10 @@ end
                                           qᵛ, qᵛ⁺ˡ, T, P, constants, sink_timescale,
                                           temperature_tendency, pressure_tendency, Γ, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
-    Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
-    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
+    ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T)
 
-    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, P, temperature_tendency,
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, P, temperature_tendency,
                                        pressure_tendency, constants, arithmetic)
     δqˡ = @withmath arithmetic (qᵛ - qᵛ⁺ˡ + Aˡ * sink_timescale) / ξˡ
     δqˡᶜ = @withmath arithmetic δqˡ + Γ / ξˡ
@@ -239,7 +237,7 @@ end
                                        coating_available = convert(typeof(qᵛ), Inf),
                                        vapor_tendency = zero(qᵛ),
                                        ice_relaxation = zero(qᵛ),
-                                       parameters = nothing, arithmetic = IEEEArithmetic())
+                                       parameters = nothing, distribution = nothing, arithmetic = IEEEArithmetic())
     (; condensation, ccn_activation_mass, ccn_activation_number, rain_condensation, rain_evaporation,
        coating_condensation, coating_evaporation) = liquid
     FT = typeof(qᵛ)
@@ -248,7 +246,7 @@ end
     evaporated = min(rain_evaporation * liquid_Δt, rain_available) + min(coating_evaporation * liquid_Δt, coating_available)
     liquid_change = (condensation + ccn_activation_mass + rain_condensation + coating_condensation) * liquid_Δt - evaporated - vapor_offset
     qᵛ_after = qᵛ - liquid_change
-    deposition = implicit_ice_deposition(parameters, deposition, ice_relaxation, qᵛ_after, liquid_change,
+    deposition = implicit_ice_deposition(parameters, distribution, deposition, ice_relaxation, qᵛ_after, liquid_change,
                                          T, P, qᵗ, constants, freezing_temperature, liquid_Δt, arithmetic)
 
     # Deposition and nucleation, over the stage where it is longer than `sink_timescale`
@@ -266,30 +264,36 @@ end
 end
 
 # The explicit deposition rate, where no relaxation coefficient is given
-@inline implicit_ice_deposition(::Nothing, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants, freezing_temperature, Δt,
-                                arithmetic = IEEEArithmetic()) = deposition
+@inline implicit_ice_deposition(::Nothing, distribution, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
+                                freezing_temperature, Δt, arithmetic = IEEEArithmetic()) = deposition
 
 # Deposition onto dry ice relaxed implicitly over the stage `Δt` (see `limit_ice_vapor_rates`), at the
 # state the liquid exchange leaves: its vapor `qᵛ` and the temperature its latent heat sets. A zero
-# coefficient (no dry ice, or no stage) keeps the explicit rate `deposition`.
-@inline function implicit_ice_deposition(parameters, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
+# coefficient (no dry ice, or no stage) keeps the explicit rate `deposition`. With a subgrid distribution the explicit
+# rate is that of the parts of the cell (`subgrid_ice_growth`), not a function of the grid-mean excess alone, and
+# the implicit relaxation takes the same factor 1 / (1 + ξⁱ ωⁱ Δt) of it. A degenerate distribution (no spread)
+# is the grid mean, and takes the grid-mean implicit rate.
+@inline function implicit_ice_deposition(parameters, distribution, deposition, εⁱ, qᵛ, liquid_change, T, P, qᵗ, constants,
                                          freezing_temperature, Δt, arithmetic = IEEEArithmetic())
     FT = typeof(qᵛ)
-    Rᵛ = FT(vapor_gas_constant(constants))
     ℒˡ = vaporization_latent_heat(constants, T)
     cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
     T_after = @withmath arithmetic T +  liquid_change * ℒˡ / cᵖᵈ
     qᵛ⁺ⁱ = p3_adjustment_ice_saturation_specific_humidity(T_after, P, qᵗ, constants, freezing_temperature, arithmetic)
     ℒⁱ = sublimation_latent_heat(constants, T_after)
-    ξⁱ = ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, Rᵛ, T_after)
+    ξⁱ = ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, T_after)
     x = qᵛ - qᵛ⁺ⁱ
     ℂᵈⁱᶠᶠ = ifelse(x < 0, FT(parameters.calibration_factor_sublimation), FT(parameters.calibration_factor_deposition))
     ωⁱ = @withmath arithmetic ℂᵈⁱᶠᶠ * εⁱ / ξⁱ
-    relaxed = @withmath arithmetic ωⁱ * x / (1 + ξⁱ * ωⁱ * Δt)
+    relaxed = relaxed_ice_deposition(distribution, deposition, ωⁱ, ξⁱ, x, Δt, arithmetic)
     # No deposition onto dry ice above freezing, as in `coupled_saturation_adjustment_rates`
     relaxed = ifelse(T_after > freezing_temperature, min(relaxed, zero(FT)), relaxed)
     return ifelse(εⁱ > 0, relaxed, deposition)
 end
+
+@inline relaxed_ice_deposition(::Nothing, dep, ωⁱ, ξⁱ, x, Δt, arithmetic) = @withmath arithmetic ωⁱ * x / (1 + ξⁱ * ωⁱ * Δt)
+@inline relaxed_ice_deposition(distribution, dep, ωⁱ, ξⁱ, x, Δt, arithmetic) =
+    @withmath arithmetic ifelse(distribution.degenerate, ωⁱ * x, dep) / (1 + ξⁱ * ωⁱ * Δt)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -632,16 +636,18 @@ end
 #####
 
 # Named for the phase each caller drives, so call sites still read as ξˡ / ξⁱ.
-@inline liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T) =
-    psychrometric_correction(ℒˡ, qᵛ⁺ˡ, p3_dry_air_heat_capacity(constants, typeof(T)), Rᵛ, T)
+@inline liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, T) =
+    psychrometric_correction(ℒˡ, qᵛ⁺ˡ, p3_dry_air_heat_capacity(constants, typeof(T)),
+                             ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface()))
 
-@inline ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, Rᵛ, T) =
-    psychrometric_correction(ℒⁱ, qᵛ⁺ⁱ, p3_dry_air_heat_capacity(constants, typeof(T)), Rᵛ, T)
+@inline ice_psychrometric_correction(constants, ℒⁱ, qᵛ⁺ⁱ, T) =
+    psychrometric_correction(ℒⁱ, qᵛ⁺ⁱ, p3_dry_air_heat_capacity(constants, typeof(T)),
+                             ∂ln_pᵛ⁺_∂T(T, constants, PlanarIceSurface()))
 
 #####
 ##### Saturation vapor pressure at freezing
 #####
-##### Derive e_s(T₀) from the Clausius-Clapeyron or Tetens formula.
+##### e_s(T₀) from the model's saturation vapor pressure over liquid.
 #####
 
 @inline function saturation_vapor_pressure_at_freezing(constants, T₀)
@@ -661,3 +667,8 @@ end
     Rᵛ = typeof(ρ)(vapor_gas_constant(constants))
     return @withmath arithmetic saturation_vapor_pressure_at_freezing(constants, T₀) / (Rᵛ * T₀ * ρ)
 end
+
+# What the heat balance of melting and that of freezing share: the saturation vapor mass fraction `qᵛ⁺₀` at the
+# freezing point, over the surface of the ice
+@inline ice_surface_exchange(p3, ρᵗʰ, constants) =
+    (; qᵛ⁺₀ = freezing_point_saturation_mass_fraction(constants, p3.process_rates.freezing_temperature, ρᵗʰ, p3.arithmetic))

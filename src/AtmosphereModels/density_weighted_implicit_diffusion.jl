@@ -62,7 +62,7 @@ using Oceananigans.TurbulenceClosures:
 #
 # `density` weights the diffusion half of the row, leaving the density the solve is
 # called with to the advection half. The two are the same field everywhere except in
-# `implicit_substep!`, which freezes the stage-entry `(w, ρᵈ)` so that the explicit and implicit
+# `dynamical_implicit_steps!`, which freezes the stage-entry `(w, ρᵈ)` so that the explicit and implicit
 # halves of the *advective* flux partition one transport (see `cache_advecting_state!`). The
 # diffusion half has no such pairing to keep: it reconstructs the specific variable as `q / ρᵈ`
 # from the field it is solving for, which the acoustic loop has already advanced, so it needs the
@@ -229,7 +229,70 @@ end
 end
 
 #####
-##### get_coefficient seam: density-weighted diffusion + implicit advection, at both z-locations
+##### Closure-supplied implicit vertical transport
+#####
+##### A closure whose vertical transport is not a diffusivity, such as the compensating (return-flow)
+##### subsidence of a mass-flux closure, which is upwind advection by a velocity the closure diagnoses,
+##### adds its own tridiagonal coefficients to the solve. As in Oceananigans'
+##### `vertically_implicit_diffusion_solver.jl`, where
+#####
+#####   ivd_diagonal(k) = 1 - Δt * implicit_linear_coefficient(k) - ivd_upper_diagonal(k) - ivd_lower_diagonal(k - 1),
+#####
+##### the closure supplies an upper off-diagonal, a lower off-diagonal and a linear coefficient, and
+##### its diagonal contribution is derived:
+#####
+#####   d_closure(k) = - Δt * λ(k) - du(k) - dl(k - 1).
+#####
+##### With λ = 0 the rows sum to one, so a constant `q` is preserved, but that is the *advective* form
+##### `∂t q = - ŵ ∂z q`. For a divergent velocity the flux form `∂t q = - ∂z(ŵ q)` differs from it by
+##### `- q ∂z ŵ`, and only the flux form conserves the column. So a closure that transports in flux
+##### form must return λ = - ∂z ŵ, discretized consistently with its off-diagonals (see
+##### `closure_implicit_linear_coefficient`). The defaults are zero; the off-diagonals then add `+0`
+##### where the advection part already adds `zero(grid)`, and the diagonal adds `-0`, which is an
+##### exact identity, so every existing coefficient is bitwise unchanged.
+#####
+##### TODO: move `closure_implicit_upper_diagonal`, `closure_implicit_lower_diagonal` and
+##### `closure_implicit_linear_coefficient` into Oceananigans' `vertically_implicit_diffusion_solver.jl`,
+##### next to `implicit_linear_coefficient` (which already plays the role of the third), as generic
+##### non-diffusive off-diagonal hooks summed over closure tuples in `closure_tuples.jl` and folded into
+##### `ivd_upper_diagonal`, `ivd_lower_diagonal` and `ivd_diagonal` with the same derived diagonal.
+##### Breeze would then keep only the density weighting below (the `ρ` passed to the hooks, and the
+##### per-column `ρᶜ` factors of the diffusive part), and these three functions and the tuple
+##### recursion could be deleted here.
+#####
+
+# Off-diagonals include Δt and vanish at boundary faces. The lower entry at k belongs to row k + 1.
+@inline closure_implicit_upper_diagonal(i, j, k, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) = zero(grid)
+
+@inline closure_implicit_lower_diagonal(i, j, k′, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) = zero(grid)
+
+# The diagonal adds -Δt λₖ - duₖ - dlₖ₋₁. Conservative transport needs λ = -∂z ŵ
+# where ŵ includes the face-to-upwind density ratio.
+@inline closure_implicit_linear_coefficient(i, j, k, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
+    zero(grid)
+
+for coefficient in (:closure_implicit_upper_diagonal, :closure_implicit_lower_diagonal, :closure_implicit_linear_coefficient)
+    @eval begin
+        @inline $coefficient(i, j, k, grid, ::Tuple{}, ::Tuple{}, args...) = zero(grid)
+
+        @inline $coefficient(i, j, k, grid, closures::Tuple, closure_fields::Tuple, args...) =
+            $coefficient(i, j, k, grid, first(closures), first(closure_fields), args...) +
+            $coefficient(i, j, k, grid, Base.tail(closures), Base.tail(closure_fields), args...)
+    end
+end
+
+# The closure's diagonal, derived from its off-diagonals and linear coefficient as in Oceananigans'
+# `ivd_diagonal` (without the identity, which the diffusive part supplies)
+@inline function closure_implicit_diagonal(i, j, k, grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ)
+    λ  = closure_implicit_linear_coefficient(i, j, k,   grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ)
+    du = closure_implicit_upper_diagonal(i, j, k,       grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ)
+    dl = closure_implicit_lower_diagonal(i, j, k - 1,   grid, closure, closure_fields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ)
+    return - Δt * λ - du - dl
+end
+
+#####
+##### get_coefficient seam: density-weighted diffusion + implicit advection + closure-supplied
+##### coefficients, at both z-locations
 #####
 ##### Oceananigans ≥ 0.110.20 appends the field's top, bottom and immersed boundary conditions after
 ##### `(advection, w, density)`, and its own fallbacks absorb them with `args...`. A method that
@@ -244,7 +307,8 @@ end
     ρ_diff = weighting_density(operator.density, ρ)
     du_diff = density_weighted_ivd_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
     du_adv  = density_weighted_advection_upper_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
-    return du_diff + du_adv
+    du_clo  = closure_implicit_upper_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
+    return du_diff + du_adv + du_clo
 end
 
 @inline function Solvers.get_coefficient(i, j, k, grid, ::VerticallyImplicitDiffusionLowerDiagonal, p, ::ZDirection,
@@ -253,7 +317,8 @@ end
     ρ_diff = weighting_density(operator.density, ρ)
     dl_diff = density_weighted_ivd_lower_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
     dl_adv  = density_weighted_advection_lower_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
-    return dl_diff + dl_adv
+    dl_clo  = closure_implicit_lower_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
+    return dl_diff + dl_adv + dl_clo
 end
 
 @inline function Solvers.get_coefficient(i, j, k, grid, ::VerticallyImplicitDiffusionDiagonal, p, ::ZDirection,
@@ -264,7 +329,8 @@ end
     d_diff = density_weighted_ivd_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
     d_adv  = density_weighted_advection_diagonal(i, j, k, grid, operator.scheme, w, Δt, ℓx, ℓy, ℓz, ρ)
     d_bc   = boundary_flux_diagonal(i, j, k, grid, ℓx, ℓy, ℓz, Δt, clk, fields, top_bc, bottom_bc, immersed_bc, ϕ)
-    return d_diff + d_adv + d_bc
+    d_clo  = closure_implicit_diagonal(i, j, k, grid, clo, K, id, ℓx, ℓy, ℓz, Δt, clk, fields, ρ_diff)
+    return d_diff + d_adv + d_bc + d_clo
 end
 
 #####

@@ -113,7 +113,7 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Build the [`P3IceLookups`](@ref) of the ice population `(qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ)`.
 `nⁱ` is the bounded number the rates see, not the pre-limiter number.
 """
-@inline function p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ)
+@inline function p3_ice_lookups(p3, qⁱ, qʷⁱ, nⁱ, Fᶠ, Fˡ, ρᶠ, ρ, freezing = true)
     parameters = p3.process_rates
     floors = parameters.floors
     deposition = p3.ice.deposition
@@ -124,10 +124,12 @@ Build the [`P3IceLookups`](@ref) of the ice population `(qⁱ, qʷⁱ, nⁱ, F�
     # The ice reference density (≈0.83 kg/m³ at 600 hPa, 253.15 K; see `IceFallSpeed`),
     # not the rain reference ≈1.275 kg/m³ of `ProcessRate`.
     ρ_correction = ice_air_density_correction(p3, fall_speed_density_factor(parameters, ρ))
-    return P3IceLookups{FT, typeof(prep)}(m_mean, Fˡ, prep, ρ_correction,
-                                          evaluate_at(deposition.ventilation, prep),
-                                          evaluate_at(deposition.enhanced_ventilation, prep),
-                                          log_m)
+    # The ventilation is read by the vapor relaxation of the ice, from the smallest mass that counts as ice, and by the
+    # freezing capacities, below the freezing temperature (`freezing`)
+    ventilated = freezing | (total_ice_mass(qⁱ, qʷⁱ) >= p3.minimum_mass_fraction)
+    ventilation = ventilated ? evaluate_at(deposition.ventilation, prep) : zero(FT)
+    enhanced_ventilation = ventilated ? evaluate_at(deposition.enhanced_ventilation, prep) : zero(FT)
+    return P3IceLookups{FT, typeof(prep)}(m_mean, Fˡ, prep, ρ_correction, ventilation, enhanced_ventilation, log_m)
 end
 
 # Standalone entry point: diagnose the liquid fraction, then bracket.

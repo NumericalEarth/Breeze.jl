@@ -308,3 +308,5 @@ compute_temperature(𝒰₀, ::Nothing, constants) = temperature(𝒰₀, consta
     convert(eltype(grid), Inf)
 
 AtmosphereModels.instantaneous_phase_relaxation(::SaturationAdjustment) = true
+
+AtmosphereModels.has_ice_phase(::WarmPhaseSaturationAdjustment) = false

@@ -1,25 +1,44 @@
 module TurbulenceClosures
 
 export TKEBasedTurbulenceClosure,
+       TurbulenceClosureStatistics,
        AbstractMixingLength,
        LocalMinimumMixingLength,
        IntegralMixingLength,
        GradientLimitedMixingLength,
        ConstantStabilityFunctions,
        RationalStabilityFunction,
+       neutral_wall_length_coefficient,
        DryStaticStability,
-       MoistStaticStability
+       MoistStaticStability,
+       SaturationWeightedStaticStability,
+       GridMeanShear,
+       SimplifiedHigherOrderClosure,
+       BlendedMixingLength,
+       ColumnStabilityDamping,
+       DowngradientSecondMoments,
+       AlgebraicThirdMoment,
+       RationalSaturatedStratificationNumber,
+       PolynomialSaturatedSkewness,
+       DoubleGaussianPDF,
+       SmoothClipping,
+       closure_parameters, with_parameters,
+       per_column_closure, set_per_column_coefficients!, PerColumnCoefficient,
+       DoubleGaussian, CondensateFluxFraction, MeanLiquidStratification,
+       ReturnToIsotropyTimeScale
 
 using Adapt: Adapt, adapt
+using Base.ScopedValues: ScopedValue
 using DocStringExtensions: TYPEDEF, TYPEDFIELDS
 using KernelAbstractions: @kernel, @index
 
 using Oceananigans: Oceananigans
-using Oceananigans.Architectures: ReactantState, child_architecture
-using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions
+using Oceananigans.Architectures: on_architecture, ReactantState, child_architecture
+using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditions, fill_halo_regions!
 using Oceananigans.BuoyancyFormulations: ∂z_b
-using Oceananigans.Fields: CenterField, ZFaceField, ZeroField
-using Oceananigans.Grids: Center, Face, inactive_cell
+using Oceananigans.Fields: Field, CenterField, XFaceField, YFaceField, ZFaceField, OneField, ZeroField
+using Oceananigans.Grids: BoundarySide, Center, Face, TwoSided, inactive_cell, topology
+using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
 
 using Oceananigans.Operators:
     # Face-centered difference operators with area metrics
@@ -32,7 +51,7 @@ using Oceananigans.Operators:
     Az_qᶠᶜᶠ, Az_qᶜᶠᶠ, Az_qᶜᶜᶜ,
     Ax_qᶠᶜᶜ, Ay_qᶜᶠᶜ, Az_qᶜᶜᶠ,
     # Interpolator functions used for ρᵣ at faces
-    ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ,
+    ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ, ℑxᶜᵃᵃ, ℑyᵃᶜᵃ,
     ℑxyᶠᶠᵃ, ℑxzᶠᵃᶠ, ℑyzᵃᶠᶠ, ℑxzᶠᵃᶠ,
     # Vertical derivative at faces, for the static stability
     ∂zᶜᶜᶠ,
@@ -51,19 +70,30 @@ using Oceananigans.TurbulenceClosures:
     _viscous_flux_wx, _viscous_flux_wy, _viscous_flux_wz,
     _diffusive_flux_x, _diffusive_flux_y, _diffusive_flux_z
 
+using Oceananigans.Advection: densityᶜᶜᶜ, densityᶜᶜᶠ
+using Oceananigans.Operators: Az, volume
 using Oceananigans.TimeSteppers: time_discretization
-using Oceananigans.Utils: Utils, @apply_regionally, launch!, prettysummary, KernelParameters
+using Oceananigans.Utils: Utils, @apply_regionally, KernelParameters, launch!, prettysummary
 
 using Breeze.Utils: @regional
-using ..AtmosphereModels: AtmosphereModels
+using ..AtmosphereModels: AtmosphereModels, StageRecombination, StepStartCombination, ConvexCombination
 using ..BoundaryConditions: BoundaryConditions as AtmosphereBoundaryConditions, DefaultGustiness, TKEGustiness
 
-using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractions, dynamics_pressure, standard_pressure, total_density, thermodynamic_state_density,
-                              precipitating_mass_fraction
+using Breeze.AtmosphereModels: fill_bounded_halo_regions!, grid_moisture_fractions, dynamics_pressure, standard_pressure,
+                              total_density, continuity_density, thermodynamic_state_density,
+                              precipitating_mass_fraction, standard_score, copy_parent!, distributed_condensate,
+                              distributed_condensate_fractions, AllCondensate, PrognosticCloudLiquid
+using Breeze.CompressibleEquations: CompressibleDynamics
+using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation
 using Breeze.AtmosphereModels.Diagnostics: microphysics_phase_equilibrium
 using Breeze.Thermodynamics: dry_air_gas_constant, vapor_gas_constant, saturation_specific_humidity,
-                             equilibrated_surface, absolute_zero_latent_heat, specific_heat_difference
+                             equilibrated_surface, absolute_zero_latent_heat, specific_heat_difference,
+                             vapor_equivalent_heat_capacity, vapor_equivalent_gas_constant, MoistureMassFractions
 using Breeze.Utils: TYPEDSIGNATURES_WITH_DEFAULTS
+using Breeze.Thermodynamics: WarmPhaseEquilibrium, MixedPhaseEquilibrium, ∂ln_pᵛ⁺_∂T, ∂ln_pᵛ⁺_∂λ,
+                             PlanarLiquidSurface, PlanarIceSurface, liquid_latent_heat, ice_latent_heat,
+                             mixture_heat_capacity, exner_exponent, mixture_gas_constant
+using SpecialFunctions: erf
 
 #####
 ##### Fallbacks for closure = nothing
@@ -190,8 +220,33 @@ end
         + δzᵃᵃᶠ(i, j, k, grid, Az_qᶜᶜᶜ, 𝒯_wz, ρᵣ, disc, closure, closure_fields, clock, model_fields, buoyancy))
 end
 
+# The floating-point type of the grid's numbers inside a kernel. A grid whose eltype is a traced number type (a
+# `ReactantState` grid with stretched z, adapted into a kernel) has no `floatmin` or `eps`, but its zero is the plain
+# float; for any other grid this is `eltype(grid)`.
+@inline grid_float_type(grid) = typeof(zero(eltype(grid)))
+
+include("turbulence_closure_statistics.jl")
 include("static_stability.jl")
 include("tke_based_turbulence_closure.jl")
+include("per_column_coefficients.jl")
+include("shear.jl")
 include("richardson_number_stability_functions.jl")
+
+include("closure_parameters.jl")
+include("clipping.jl")
+include("column_utilities.jl")
+include("second_moments.jl")
+include("third_moments.jl")
+include("third_moment_limiters.jl")
+include("pdf_saturation.jl")
+include("assumed_pdfs.jl")
+
+include("subgrid_distribution.jl")
+include("tke_transport.jl")
+include("applied_flux_energetics.jl")
+
+# The configurations and components of one closure
+include("SimplifiedHigherOrderClosures/SimplifiedHigherOrderClosures.jl")
+using .SimplifiedHigherOrderClosures
 
 end # module TurbulenceClosures

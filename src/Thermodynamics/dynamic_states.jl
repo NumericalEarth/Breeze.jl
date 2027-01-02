@@ -8,12 +8,11 @@ abstract type AbstractReferencePressureState{FT} <: AbstractThermodynamicState{F
 
 @inline Base.eltype(::AbstractThermodynamicState{FT}) where FT = FT
 
-@inline function density(𝒰::AbstractReferencePressureState, constants)
-    pᵣ = 𝒰.reference_pressure
-    T = temperature(𝒰, constants)
-    q = 𝒰.moisture_mass_fractions
-    return density(T, pᵣ, q, constants)
-end
+@inline density(𝒰::AbstractReferencePressureState, constants) = density(𝒰, constants, temperature(𝒰, constants))
+
+# The density of a state whose temperature `T = temperature(𝒰, constants)` the caller already holds
+@inline density(𝒰::AbstractReferencePressureState, constants, T) =
+    density(T, 𝒰.reference_pressure, 𝒰.moisture_mass_fractions, constants)
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -317,6 +316,7 @@ end
 # Density is carried directly (not derived from a reference pressure), so the pressure
 # is the one quantity that has to be diagnosed rather than read off the state.
 @inline density(𝒰::LiquidIceDensityState, constants) = 𝒰.density
+@inline density(𝒰::LiquidIceDensityState, constants, T) = 𝒰.density
 
 @inline air_pressure(𝒰::LiquidIceDensityState, constants) = air_pressure(𝒰, constants, temperature(𝒰, constants))
 

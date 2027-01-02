@@ -13,10 +13,13 @@ using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperti
                                                        compute_p3_process_rates, liquid_equilibrium_condensate
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, with_moisture, saturation_specific_humidity,
-                             PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
+                             PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure,
+                             liquid_latent_heat
 using Oceananigans: CPU, RectilinearGrid, Flat, Bounded, TendencyCallsite
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
+using Breeze.AtmosphereModels: PrescribedStatistics
+using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses, AerosolActivation, AerosolMode
 using Test
 
 const PPP = PredictedParticleProperties
@@ -38,12 +41,12 @@ cell_microphysics(qᶜˡ, nᶜˡ; qʳ = zero(qᶜˡ), nʳ = zero(qᶜˡ)) =
 
 # The rates of one cell at the state (qᵛ, qᶜˡ), for a stage of length Δt that starts from that
 # state (c̃ = qᶜˡ), or without a stage (the explicit rates)
-function stage_rates(p3, qᵛ, qᶜˡ, constants, Δt; qʳ = zero(qᵛ), nʳ = zero(qᵛ))
+function stage_rates(p3, qᵛ, qᶜˡ, constants, Δt; nᶜˡ = oftype(qᵛ, 1e8), qʳ = zero(qᵛ), nʳ = zero(qᵛ))
     FT = typeof(qᵛ)
     ρ = one(FT)
     𝒰 = cell_state(qᵛ, qᶜˡ, constants)
-    ℳ = cell_microphysics(qᶜˡ, FT(1e8); qʳ, nʳ)
-    stage = isnothing(Δt) ? nothing : LiquidRelaxationStage(FT(Δt), qᶜˡ, FT(1e8), true)
+    ℳ = cell_microphysics(qᶜˡ, FT(nᶜˡ); qʳ, nʳ)
+    stage = isnothing(Δt) ? nothing : LiquidRelaxationStage(FT(Δt), qᶜˡ, FT(nᶜˡ), true)
     return compute_p3_process_rates(p3, ρ, ℳ, 𝒰, constants, nothing, temperature(𝒰, constants),
                                     zero(FT), zero(FT), nothing, stage)
 end
@@ -478,6 +481,35 @@ end
     end
 end
 
+# The droplets that activation seeds grow at the fixed rate too, however fast their diffusional growth is
+@testset "Fixed condensation timescale where activation seeds droplets [$label]" for (label, aerosol) in
+        (("prescribed number", nothing), ("aerosol activation", AerosolActivation(AerosolMode(Float64))))
+    constants = ThermodynamicConstants(Float64)
+    τ = 1e3
+    cloud = PPP.CloudDroplets(Float64; condensation_timescale = τ)
+    # This analytic denominator is the uniform activation sink; the proportional default
+    # for aerosol activation is checked separately in p3_switch_conditioning.jl.
+    activation_vapor_sink = PPP.UniformActivationSink()
+    fixed = P3Microphysics(Float64; aerosol, cloud, activation_vapor_sink,
+                            cloud_relaxation = PPP.CondensationTimescaleRelaxation())
+    physical = P3Microphysics(Float64; aerosol, cloud, activation_vapor_sink)
+    ωᵃ = isnothing(aerosol) ? 1 / fixed.process_rates.sink_limiting_timescale : 1 / aerosol.activation_timescale
+
+    qᵛ = cell_saturation(0.0, constants) + 1e-4
+    𝒰 = cell_state(qᵛ, 0.0, constants)
+    T = temperature(𝒰, constants)
+    qᵛ⁺ˡ = saturation_specific_humidity(T, density(𝒰, constants), constants, PlanarLiquidSurface())
+    for Δt in (1.0, 10.0, 100.0)
+        rates = stage_rates(fixed, qᵛ, 0.0, constants, Δt; nᶜˡ = 0.0)
+        @test rates.ccn_activation_mass > 0
+        ξˡ = PPP.liquid_psychrometric_correction(constants, liquid_latent_heat(T, constants), qᵛ⁺ˡ, T)
+        εˡ = ξˡ / τ
+        @test rates.condensation ≈ εˡ * (qᵛ - qᵛ⁺ˡ) / ξˡ / (1 + Δt * (εˡ + ωᵃ)) rtol = 1e-10
+        # The size-dependent rate of the same droplets is faster
+        @test stage_rates(physical, qᵛ, 0.0, constants, Δt; nᶜˡ = 0.0).condensation > 2 * rates.condensation
+    end
+end
+
 @testset "Condensation rate: automatic vs finite-difference derivative at small and large ωΔt" begin
     FT = Float64
     constants = ThermodynamicConstants(FT)
@@ -533,4 +565,43 @@ end
         @test Δt * implicit < gap
     end
     @test rates(LiquidRelaxationStage(FT(60), zero(FT), zero(FT), false)).nucleation_number == explicit
+end
+
+# With a subgrid distribution, nucleation acts in the fraction f of the cell above the threshold, at the rate
+# f (nⁱⁿᵖ - nⁱ) / τ: its backward Euler over a stage weights the explicit rate by τ / (τ + f Δt), so that a long
+# stage converges to the short stages' march, and f = 1 (the grid mean) keeps τ / (τ + Δt).
+@testset "Deposition nucleation in a subgrid nucleating fraction: backward Euler at the time scale τ / f [$FT]" for FT in test_float_types()
+    constants = ThermodynamicConstants(FT)
+    T = FT(250)
+    𝒰⁰ = cell_state(FT(1e-3), zero(FT), constants; T)
+    ice_saturation = saturation_specific_humidity(T, density(𝒰⁰, constants), constants, PlanarIceSurface())
+    𝒰 = cell_state(FT(1.1) * ice_saturation, zero(FT), constants; T)
+    ρ = density(𝒰, constants)
+    grid_mean = P3Microphysics(FT)
+    subgrid = P3Microphysics(FT; condensation = SubgridCondensation(PrescribedStatistics(zero(FT)); processes = AllProcesses()))
+    # A distribution of the vapor excess wide enough that part of the cell is below the nucleation threshold
+    statistics = (; a = FT.((0.5, 0.5)), μ = FT.((1e-5, -1e-5)), σ = FT.((6e-5, 6e-5)), f⁺ = FT(0.5), ωᵐ = zero(FT))
+    mⁱ = FT(grid_mean.process_rates.nucleated_ice_mass)   # the ice the nucleated crystals carry
+    rates(p3, stats, stage; nⁱ = zero(FT)) =
+        compute_p3_process_rates(p3, ρ, P3MicrophysicalState(zero(FT), zero(FT), zero(FT), zero(FT), nⁱ * mⁱ, nⁱ,
+                                                             ntuple(_ -> zero(FT), 6)...),
+                                 𝒰, constants, nothing, T, zero(FT), zero(FT), stats, stage).nucleation_number
+    stage(Δt) = LiquidRelaxationStage(FT(Δt), zero(FT), zero(FT), true)
+    τ = FT(grid_mean.process_rates.ice_nucleation_timescale)
+
+    # The grid mean nucleates in the whole cell (f = 1): its weight is τ / (τ + Δt), bitwise
+    whole = rates(grid_mean, nothing, nothing)
+    @test whole > 0
+    for Δt in FT.((2, 60))
+        @test rates(grid_mean, nothing, stage(Δt)) == whole * (τ / (τ + Δt))
+    end
+
+    explicit = rates(subgrid, statistics, nothing)
+    f = explicit / whole
+    @test 0 < f < 1
+    for Δt in FT.((2, 60, 600))
+        implicit = rates(subgrid, statistics, stage(Δt))
+        @test implicit ≈ explicit * τ / (τ + f * Δt)
+        @test Δt * implicit < whole * τ    # the stage never passes the ice-nucleating particle number
+    end
 end

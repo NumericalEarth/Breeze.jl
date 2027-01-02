@@ -158,18 +158,18 @@ collected water and the liquid coating can freeze, from the ventilated heat
 balance of an ice particle whose surface is held at `T₀`. Both share the
 conduction and vapor-diffusion terms; see [`wet_growth_capacity`](@ref) and
 [`refreezing_rate`](@ref) for what each freezes. The total density `ρ` weights the vapor
-flux; the freezing-point saturation fraction is evaluated at the thermodynamic state
-density `ρᵗʰ`.
+flux; the freezing-point saturation fraction of `exchange` is evaluated at the thermodynamic
+state density `ρᵗʰ`.
 
 # Returns
 - `(wet_growth, refreezing)` capacities [kg/kg/s], zero when T ≥ T₀
 """
-@inline function freezing_capacities(p3, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport, lookups)
+@inline function freezing_capacities(p3, nⁱ, T, qᵛ, ρ, ρᵗʰ, constants, transport, lookups,
+                                     exchange = ice_surface_exchange(p3, ρᵗʰ, constants))
     FT = typeof(T)
     parameters = p3.process_rates
     T₀ = parameters.freezing_temperature
-
-    q_sat0 = freezing_point_saturation_mass_fraction(constants, T₀, ρᵗʰ, p3.arithmetic)
+    T < T₀ || return zero(FT), zero(FT)
 
     # Ventilation integral (same as deposition/melting)
     ventilated_capacitance = ventilation_from_terms(lookups.ventilation, lookups.enhanced_ventilation,
@@ -179,7 +179,7 @@ density `ρᵗʰ`.
     # 2π (not 4π) because ventilated_capacitance stores capm = 2 × capacitance, as in melting.
     surface_factor = 2 * FT(π) * ventilated_capacitance * max(0, nⁱ)
     conduction = surface_factor * transport.Kᵃ * (T₀ - T)          # [W/kg]
-    vapor_flux = surface_factor * transport.Dᵛ * ρ * (q_sat0 - qᵛ) # [kg/kg/s]
+    vapor_flux = surface_factor * transport.Dᵛ * ρ * (exchange.qᵛ⁺₀ - qᵛ) # [kg/kg/s]
 
     # Wet growth: collected drops warm from T to T₀, then freeze at a wet surface,
     # so the latent heats are taken at T₀. Drops are no colder than homogeneous
@@ -195,9 +195,7 @@ density `ρᵗʰ`.
     ℒᶠʳ = fusion_latent_heat(constants, T)
     refreezing = @withmath p3.arithmetic (conduction + ℒⁱ * vapor_flux) / ℒᶠʳ
 
-    below_freezing = T < T₀
-    return ifelse(below_freezing, max(0, wet_growth), zero(wet_growth)),
-           ifelse(below_freezing, max(0, refreezing), zero(refreezing))
+    return max(0, wet_growth), max(0, refreezing)
 end
 
 """

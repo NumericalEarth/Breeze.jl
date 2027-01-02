@@ -88,7 +88,7 @@ const steep_configurations =
      (AdjointPressureFlux(), ThreeSweepColumn()))
 
 # The closures, the discretizations over steep terrain, and, last, the constructor error, which steps nothing
-const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(), steep_configurations...,
+const configurations = (nothing, SmagorinskyLilly(), TKEBasedTurbulenceClosure(; subgrid_distribution=nothing), steep_configurations...,
                        :halo_too_small)
 
 # The case without a closure also carries the bottom momentum fluxes.

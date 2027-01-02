@@ -22,8 +22,8 @@ methods that Oceananigans defines for the same names.
 """
 atmosphere_time_stepper(name::Symbol, args...; kwargs...) = atmosphere_time_stepper(Val(name), args...; kwargs...)
 atmosphere_time_stepper(name, args...; kwargs...) = TimeStepper(name, args...; kwargs...)
-using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, build_closure_fields,
-                                       closure_required_tracers, VerticallyImplicitTimeDiscretization
+using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, closure_required_tracers,
+                                         VerticallyImplicitTimeDiscretization
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.Utils: launch!, prettytime, prettykeys, with_tracers
 
@@ -96,6 +96,10 @@ end
 # maps/moves to the grid architecture so they can be indexed inside GPU kernels.
 materialize_closure(closure, scalar_names, arch) = with_tracers(scalar_names, closure)
 materialize_closure(closures::Tuple, scalar_names, arch) = map(closure -> materialize_closure(closure, scalar_names, arch), closures)
+
+# Extended by closures that need a dynamics with prognostic momentum
+validate_closure_dynamics(closure, dynamics) = nothing
+validate_closure_dynamics(closures::Tuple, dynamics) = foreach(closure -> validate_closure_dynamics(closure, dynamics), closures)
 materialize_coriolis(coriolis, arch) = coriolis
 
 """
@@ -346,6 +350,7 @@ function AtmosphereModel(grid;
                                               cache_advecting_state = advection_needs_solver,
                                               moisture_forcing_names = moisture_forcing_names(microphysics),
                                               microphysical_names = prognostic_field_names(microphysics),
+                                              unroll_stages = uses_earlier_stages(closure),
                                               timestepper_kwargs...)
     else
         timestepper = atmosphere_time_stepper(timestepper, grid, prognostic_model_fields; implicit_solver, timestepper_kwargs...)
@@ -377,7 +382,9 @@ function AtmosphereModel(grid;
     # `materialize_closure` (extended in `SingleColumnMode`) maps over the array and moves it to the
     # grid architecture; a scalar closure just gets `with_tracers`.
     closure = materialize_closure(closure, scalar_names, arch)
-    closure_fields = build_closure_fields(nothing, grid, clock, scalar_names, regularized_boundary_conditions, closure)
+    validate_closure_dynamics(closure, dynamics)
+    closure_fields = build_atmosphere_closure_fields(grid, clock, scalar_names, regularized_boundary_conditions, closure,
+                                                     microphysics, stage_count(timestepper))
 
     model = AtmosphereModel(arch,
                             grid,

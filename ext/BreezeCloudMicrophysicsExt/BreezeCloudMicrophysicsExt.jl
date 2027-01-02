@@ -56,6 +56,7 @@ using Breeze.Thermodynamics:
     PlanarLiquidSurface,
     PlanarIceSurface,
     saturation_vapor_pressure,
+    ∂ln_pᵛ⁺_∂T,
     saturation_specific_humidity,
     supersaturation,
     liquid_latent_heat,

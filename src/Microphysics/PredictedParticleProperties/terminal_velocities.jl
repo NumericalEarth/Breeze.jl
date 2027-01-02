@@ -127,10 +127,9 @@ end
 @inline function ice_terminal_velocity_mass_weighted(p3, qⁱ, lookups::P3IceLookups)
     FT = typeof(qⁱ)
     qⁱ₊ = max(0, qⁱ)
-    velocity = tabulated_fall_speed(p3.ice.fall_speed.mass_weighted, lookups.prep,
-                                    lookups.ρ_correction)
     active = qⁱ₊ >= p3.minimum_mass_fraction
-    return ifelse(active, velocity, zero(FT))
+    active || return zero(FT)
+    return tabulated_fall_speed(p3.ice.fall_speed.mass_weighted, lookups.prep, lookups.ρ_correction)
 end
 
 # Tabulated version: use the four-dimensional ice lookup table. The mass- and

@@ -994,6 +994,26 @@ const OPTICS = (GrayOptics(), EcCKDOptics())
         @test scheduled == [(3, 1), (6, 1)]
     end
 
+    # The single-column multirate step has a time step of its own, and ends it as the steppers above do
+    @testset "Updates per firing iteration, single-column multirate step, $(nameof(typeof(microphysics)))" for
+            microphysics in (nothing, DCMIP2016KesslerMicrophysics())
+        grid = RectilinearGrid(default_arch; size=8, z=(0, 1000), topology=(Flat, Flat, Bounded))
+        constants = ThermodynamicConstants(saturation_vapor_pressure=TetensFormula())
+        dynamics = AnelasticDynamics(ReferenceState(grid, constants; base_pressure=101325, potential_temperature=300))
+        radiation = LoggingRadiation(IterationInterval(3), CenterField(grid), Tuple{Int, Int}[])
+        model = AtmosphereModel(grid; dynamics, thermodynamic_constants=constants, microphysics, radiation,
+                                advection=nothing, timestepper=:MultirateInfinitesimalStep)
+        set!(model; θ = z -> 300 + 0.01 * z)
+        time_step!(model, 1) # solves again at iteration 0, to prepare the first step
+        empty!(radiation.updates)
+
+        for _ in 2:7
+            time_step!(model, 1)
+        end
+
+        @test radiation.updates == [(3, 1), (6, 1)]
+    end
+
     # The clock's stage is the next stage to run: only stage 1, the start of a step, can solve. With a
     # single-stage time stepper (Oceananigans' `QuasiAdamsBashforth2`) the clock stays at stage 1,
     # so every update solves when the schedule fires. Iteration 0 always solves.

@@ -4,13 +4,13 @@ using Oceananigans: Face, UpdateStateCallsite, TendencyCallsite, instantiated_lo
 using Oceananigans.Advection: update_advection!
 using Oceananigans.BoundaryConditions: fill_halo_regions!, compute_x_bcs!, compute_y_bcs!, compute_z_bcs!,
                                        update_boundary_conditions!, _compute_z_bcs!, NotFluxBC
-using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters,
-                          TwoSided, Connected
+using Oceananigans.Grids: topology, horizontally_extended_interior_kernel_parameters, TwoSided, Connected
 using Oceananigans.ImmersedBoundaries: mask_immersed_field!
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.OutputReaders: update_field_time_series!, extract_field_time_series
 using Oceananigans.TimeSteppers: TimeSteppers, Clock
-using Oceananigans.TurbulenceClosures: compute_closure_fields!
+using Oceananigans.TurbulenceClosures: build_closure_fields, compute_closure_fields!
+using Oceananigans.TurbulenceClosures.Smagorinskys: LagrangianAveragedDynamicSmagorinsky
 using Oceananigans.Units: Time
 using Oceananigans.Utils: launch!, KernelParameters
 using Oceananigans.Operators: ℑxᶠᵃᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶠ
@@ -68,6 +68,7 @@ function refresh_diagnostic_state!(model)
 
     Oceananigans.Models.update_model_field_time_series!(model, model.clock)
 
+    # Synchronous: nothing completes an asynchronous fill here, so a `Distributed` grid would never receive the tracers' halos
     fill_prognostic_halo_regions!(model, boundary_condition_args(model)...)
     # Momentum is a prognostic field, filled just above, and so is the continuity density
     # unless it is a reference profile (anelastic dynamics).
@@ -322,7 +323,10 @@ function compute_auxiliary_variables!(model; fill_momentum = true, fill_density 
     # closure arrays (e.g. CATKE) have non-`nothing` closure fields and are handled as usual.
     if !(model.closure isa AbstractArray && isnothing(model.closure_fields))
         # Oceananigans closures launch on `model.grid`, so a multi-region model computes them region by region
-        @apply_regionally compute_horizontally_extended_closure_fields!(model)
+        @apply_regionally compute_extended_closure_fields!(model.closure_fields, model.closure, model)
+        # The local fill imposes the boundary conditions of the closure fields and the periodic
+        # images within a rank. Nothing is exchanged between ranks: the halo cells the tendencies
+        # read have just been computed.
         fill_halo_regions!(model.closure_fields; only_local_halos=true)
     end
 
@@ -331,11 +335,33 @@ function compute_auxiliary_variables!(model; fill_momentum = true, fill_density 
     return nothing
 end
 
-# Closure fields are computed one cell past the interior in x and y, from inputs whose halos are
-# already filled, so that across a seam between ranks only local halos need filling.
-function compute_horizontally_extended_closure_fields!(model)
-    parameters = horizontally_extended_interior_kernel_parameters(model.grid)
-    compute_closure_fields!(model.closure_fields, model.closure, model; parameters)
+#####
+##### Closure fields, computed one cell into the horizontal halos
+#####
+
+# Diffusive fluxes need the closure in the first horizontal halo cell.
+closure_fields_kernel_parameters(grid, closure) = horizontally_extended_interior_kernel_parameters(grid)
+
+# An array of closures (a per-column ensemble) is indexed by column, and has no halo columns.
+closure_fields_kernel_parameters(grid, ::AbstractArray) = :xyz
+
+# The Lagrangian-averaged coefficient is advanced in the interior by `step_closure_prognostics!`,
+# from its own previous values, so that its halos hold nothing a viscosity could be computed from.
+# TODO: on a `Distributed` grid this closure is wrong next to a rank boundary, in Oceananigans too:
+# `𝒥ᴸᴹ` and `𝒥ᴹᴹ` are time-stepped state whose halos must be exchanged after each update, as must
+# those of `Σ` and `Σ̄`, which Oceananigans fills with `only_local_halos=true` before filtering them.
+closure_fields_kernel_parameters(grid, ::LagrangianAveragedDynamicSmagorinsky) = :xyz
+
+compute_extended_closure_fields!(closure_fields, closure, model) =
+    compute_closure_fields!(closure_fields, closure, model;
+                            parameters = closure_fields_kernel_parameters(model.grid, closure))
+
+# Each closure of a tuple over its own region
+compute_extended_closure_fields!(::Tuple{}, ::Tuple{}, model) = nothing
+
+function compute_extended_closure_fields!(closure_fields::Tuple, closures::Tuple, model)
+    compute_extended_closure_fields!(first(closure_fields), first(closures), model)
+    compute_extended_closure_fields!(Base.tail(closure_fields), Base.tail(closures), model)
     return nothing
 end
 
@@ -698,3 +724,86 @@ end
 
 compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model) =
     throw(ArgumentError("The numbers of closures and closure fields must match."))
+
+#####
+##### Closure work around the vertically implicit solves of a stage
+#####
+
+# Every Breeze time stepper calls these hooks in each stage, in this order. A component that needs them adds methods for
+# its fields. `combination` says how the time stepper forms the stage (see below), Δt is the time step of the stage, and
+# `scratch` is the storage of the tendencies, whose ρu and ρv are free from the solves of a stage to the next evaluation of
+# the tendencies.
+closure_before_stage_combination!(closure_fields, closure, model, Δt, combination) = nothing
+closure_before_implicit_solve!(closure_fields, closure, model, name, scratch) = nothing
+closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing
+closure_before_thermodynamic_solve!(closure_fields, closure, model, Δt) = nothing
+closure_after_implicit_solves!(closure_fields, closure, model, Δt, scratch) = nothing
+
+# Whether the implicit solve of `name` precedes those of the other variables
+solved_before_other_variables(closure, name) = false
+
+#####
+##### How a time stepper forms a stage
+#####
+
+# Stage i combines the states Yⱼ of the stages before it and their tendencies Gⱼ = G(Yⱼ₋₁), with Y₀ = Uⁿ:
+#
+#     Yᵢ = Σⱼ wᵢⱼ Yⱼ + Δt Σⱼ bᵢⱼ Gⱼ,   Σⱼ wᵢⱼ = 1,
+#
+# where a weight can be negative. This is the general case, a multirate infinitesimal step.
+struct StageRecombination{B}
+    stage :: Int
+    stages :: Int
+    tendency_weights :: B # (bᵢ₁, …, bᵢᵢ)
+end
+
+# Yᵢ = Uⁿ + Δt Gᵢ: every stage of Wicker–Skamarock RK3
+struct StepStartCombination end
+
+# Yᵢ = (1 - α) Uⁿ + α (Yᵢ₋₁ + Δt Gᵢ): every stage of SSP RK3, where Δt is the time step of the whole step
+struct ConvexCombination{A}
+    α :: A
+end
+
+# The number of stages that a component has to size its storage for: none, if no stage depends on the ones before it
+# otherwise than through the state
+stage_count(timestepper) = 0
+
+# Whether a component keeps something of each stage for the later ones. The stages of the time stepper then have integer
+# indices
+uses_earlier_stages(closure) = false
+uses_earlier_stages(closures::Tuple) = any(uses_earlier_stages, closures)
+
+#####
+##### Closure fields
+#####
+
+# Extended by closures whose fields depend on the microphysics or on the number of stages
+build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics, stages) =
+    build_closure_fields(grid, clock, scalar_names, boundary_conditions, closure)
+build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closures::Tuple, microphysics, stages) =
+    map(closures) do closure
+        build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics, stages)
+    end
+
+#####
+##### The hooks of a tuple of closures: each member's, in the order of the tuple
+#####
+
+for (hook, arguments) in ((:closure_before_stage_combination!, (:Δt, :combination)),
+                          (:closure_before_implicit_solve!, (:name, :scratch)),
+                          (:closure_after_first_solves!, (:Δt,)),
+                          (:closure_before_thermodynamic_solve!, (:Δt,)),
+                          (:closure_after_implicit_solves!, (:Δt, :scratch)))
+    @eval begin
+        $hook(::Tuple{}, ::Tuple{}, model, $(arguments...)) = nothing
+
+        function $hook(closure_fields::Tuple, closures::Tuple, model, $(arguments...))
+            $hook(first(closure_fields), first(closures), model, $(arguments...))
+            $hook(Base.tail(closure_fields), Base.tail(closures), model, $(arguments...))
+            return nothing
+        end
+    end
+end
+
+solved_before_other_variables(closures::Tuple, name) = any(closure -> solved_before_other_variables(closure, name), closures)

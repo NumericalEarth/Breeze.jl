@@ -71,6 +71,7 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     # Aggregation is gated on bulk ice mass only, with the number floored at
     # `minimum_number_per_unit_mass` before the collection kernel is evaluated.
     aggregation_active = qⁱ_total >= p3.minimum_mass_fraction
+    aggregation_active || return zero(FT)
 
     # Temperature-dependent sticking efficiency (linear ramp)
     # Cold ice is less sticky, near-melting ice is very sticky
@@ -100,5 +101,5 @@ See [Morrison and Milbrandt (2015a)](@cite Morrison2015parameterization).
     # the rain reference; see `p3_ice_lookups`.
     rate = ρ * mean_collection_kernel * nⁱ₊^2 * lookups.ρ_correction
 
-    return ifelse(aggregation_active, rate, zero(FT))
+    return rate
 end

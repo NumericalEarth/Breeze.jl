@@ -51,7 +51,7 @@ export
     # Subgrid supersaturation statistics and the phase relaxation rate
     AbstractSupersaturationStatistics,
     PrescribedStatistics,
-    PrescribedPlumeStatistics,
+    PrescribedMixtureStatistics,
     supersaturation_statistics,
     supersaturation_statistics_model_fields,
     phase_relaxation_rate,

@@ -11,6 +11,7 @@ using Test
 BreezeCloudMicrophysicsExt = Base.get_extension(Breeze, :BreezeCloudMicrophysicsExt)
 using .BreezeCloudMicrophysicsExt: OneMomentCloudMicrophysics, TwoMomentCloudMicrophysics
 using Breeze.Microphysics: DCMIP2016KesslerMicrophysics
+using Breeze.Microphysics.PredictedParticleProperties: AllProcesses, SubgridCondensation
 using Breeze.Thermodynamics: TetensFormula
 
 const NSPIN = 6
@@ -58,6 +59,17 @@ function compressible_model(FT; time_discretization=ExplicitTimeStepping(), micr
     dynamics = CompressibleDynamics(time_discretization; reference_potential_temperature=300)
     model = AtmosphereModel(grid; dynamics, microphysics, closure, timestepper, timestepper_kwargs, model_kwargs...)
     set!(model; ρ=model.dynamics.reference_state.density, θ=θᵢ, qᵗ=0.015, u=uᵢ)
+    return model
+end
+
+# A cloudy column whose first tendencies after the restart limit the microphysics by the time step
+function column_model(FT; kw...)
+    grid = RectilinearGrid(default_arch, FT; size=16, z=(0, 1_600), topology=(Flat, Flat, Bounded))
+    reference_state = ReferenceState(grid, ThermodynamicConstants(FT), base_pressure=101325, potential_temperature=290)
+    condensation = SubgridCondensation(Breeze.TurbulenceClosureStatistics(); processes=AllProcesses())
+    microphysics = PredictedParticlePropertiesMicrophysics(FT; condensation)
+    model = AtmosphereModel(grid; dynamics=AnelasticDynamics(reference_state), microphysics, kw...)
+    set!(model; θ = z -> 290 + 6e-3 * max(z - 700, 0), qᵗ = z -> z < 700 ? 0.0105 : 0.004, u = 5)
     return model
 end
 
@@ -125,7 +137,7 @@ end
         end
 
         @testset "prognostic TKE closure" begin
-            test_bitwise_restart(() -> anelastic_model(FT; closure=TKEBasedTurbulenceClosure()))
+            test_bitwise_restart(() -> anelastic_model(FT; closure=TKEBasedTurbulenceClosure(; subgrid_distribution=nothing)))
         end
 
         @testset "gray radiation" begin
@@ -186,6 +198,10 @@ end
                                                           thermodynamic_constants))
         end
 
+        @testset "prognostic TKE closure" begin
+            test_bitwise_restart(() -> compressible_model(FT; closure=TKEBasedTurbulenceClosure(; subgrid_distribution=nothing)); Δt=explicit_Δt)
+        end
+
         # Stochastic rounding keeps no state: its random numbers are a hash of the seed and the
         # iteration, which the checkpoint restores.
         @testset "split-explicit, stochastic rounding" begin
@@ -193,5 +209,25 @@ end
             test_bitwise_restart(() -> compressible_model(FT; time_discretization=SplitExplicitTimeDiscretization(),
                                                           timestepper_kwargs = (; rounding)))
         end
+    end
+
+    @testset "SimplifiedHigherOrderClosure, $name" for (name, build, step) in (
+            ("anelastic", closure -> anelastic_model(FT; closure, microphysics=SaturationAdjustment()), Δt),
+            ("split-explicit", closure -> compressible_model(FT; closure, microphysics=SaturationAdjustment(),
+                                                             time_discretization=SplitExplicitTimeDiscretization()), Δt),
+            ("split-explicit, multirate infinitesimal step",
+             closure -> compressible_model(FT; closure, microphysics=SaturationAdjustment(),
+                                           time_discretization=SplitExplicitTimeDiscretization(),
+                                           timestepper=:MultirateInfinitesimalStep), Δt),
+            ("single-column multirate infinitesimal step",
+             closure -> column_model(FT; closure, timestepper=:MultirateInfinitesimalStep), 10))
+        test_bitwise_restart(() -> build(SimplifiedHigherOrderClosure(FT)); Δt=step)
+    end
+
+    @testset "single-column multirate infinitesimal step, checkpoint without the time step" begin
+        timestepper = column_model(FT; timestepper=:MultirateInfinitesimalStep).timestepper
+        outer_Δt = timestepper.stage[].outer_Δt
+        Oceananigans.restore_prognostic_state!(timestepper, (; substepper=nothing))
+        @test timestepper.stage[].outer_Δt == outer_Δt
     end
 end

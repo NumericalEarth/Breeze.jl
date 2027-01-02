@@ -366,6 +366,8 @@ The Kessler scheme performs its own saturation adjustment internally via the ker
 
 AtmosphereModels.moisture_prognostic_name(::DCMIP2016KM) = :ρqᵛ
 
+@inline AtmosphereModels.distributed_condensate(::DCMIP2016KM, μ) = AtmosphereModels.PrognosticCloudLiquid(μ.ρqᶜˡ)
+
 AtmosphereModels.liquid_mass_fraction(::DCMIP2016KM, model) = model.microphysical_fields.qᶜˡ + model.microphysical_fields.qʳ
 
 # Grid model: prognostic stores true vapor; construct fractions directly from fields.
@@ -379,6 +381,7 @@ end
 @inline AtmosphereModels.radiative_cloud_properties(i, j, k, grid, ::DCMIP2016KM, ρ, μ, q, ice_radius) =
     @inbounds (liquid = μ.qᶜˡ[i, j, k], ice = zero(ρ), ice_radius = ice_radius)
 AtmosphereModels.ice_mass_fraction(::DCMIP2016KM, model) = nothing
+AtmosphereModels.has_ice_phase(::DCMIP2016KM) = false
 
 # Rain sedimentation is applied by the scheme's own column kernel, so no tracer
 # advertises a sedimentation velocity and the generic fallback (`nothing`) stands.

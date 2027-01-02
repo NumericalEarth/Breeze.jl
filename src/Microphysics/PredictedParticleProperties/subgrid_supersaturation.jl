@@ -12,11 +12,11 @@
 #     `subgrid_vapor_excess_correlation`). `statistics` supplies the distribution through
 #     `AtmosphereModels.supersaturation_statistics`.
 #
-# Γ enters the vapor exchange of cloud liquid only: its diffusional growth and decay, the seed
-# mass with which prescribed-number droplets start that growth, and the saturation-adjustment
-# caps on those two rates. Rain, ice, aerosol activation and every collection process keep
-# their grid-mean form. Evaporation stays limited by the cloud liquid present (the clamp
-# -qᶜˡ / τ in `coupled_saturation_adjustment_rates`).
+# With the default `processes = CloudCondensationOnly()` Γ enters the vapor exchange of cloud liquid only: its diffusional
+# growth and decay, the seed mass with which prescribed-number droplets start that growth, and the saturation-adjustment
+# caps on those two rates. Rain, ice, aerosol activation and every collection process keep their grid-mean form.
+# Evaporation stays limited by the cloud liquid present (the clamp -qᶜˡ / τ in `coupled_saturation_adjustment_rates`).
+# With `AllProcesses()` the distribution also enters the processes listed there.
 
 """
 $(TYPEDEF)
@@ -45,7 +45,8 @@ vapor excess over liquid, ``ωˡ (μ + Γ)``, where ``μ = δqᵛ⁺ˡ`` is the 
 
 with ``φ`` and ``Φ`` the standard normal density and distribution function, so that
 ``μ + Γ = ⟨\\max(0, δqᵛ⁺ˡ)⟩``. The spread ``σ`` comes from
-`supersaturation_statistics(statistics, ...)`. For a mixture of Gaussian plumes with weights
+`supersaturation_statistics(statistics, ...)`, for instance the closure's own distribution,
+`Breeze.TurbulenceClosures.TurbulenceClosureStatistics()`. For a mixture of Gaussian components with weights
 ``aᵢ``, offsets ``μᵢ - Σⱼ aⱼ μⱼ`` and spreads ``σᵢ``, ``Γ = Σᵢ aᵢ [σᵢ G(μ̃ᵢ / σᵢ) - μ̃ᵢ]`` with
 ``μ̃ᵢ = μ + μᵢ - Σⱼ aⱼ μⱼ``. As ``σ → 0``, ``Γ → 0`` and the grid-mean rate is recovered.
 
@@ -54,46 +55,46 @@ the truncation is taken about the grid-mean saturation excess ``s̄ = μ + ξˡ 
 ``μ`` (``ξˡ`` the psychrometric correction), so that the rate is ``ωˡ (⟨s⁺⟩ - ξˡ qᶜˡ)`` and
 vanishes when the cloud liquid is the distribution's equilibrium condensate.
 
+`processes` sets which P3 processes read the distribution: [`CloudCondensationOnly`](@ref) or [`AllProcesses`](@ref).
+
 $(TYPEDFIELDS)
 
 ```jldoctest
-julia> using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation
+julia> using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, CloudCondensationOnly
 
 julia> using Breeze.AtmosphereModels: PrescribedStatistics
 
 julia> SubgridCondensation(PrescribedStatistics(1e-4))
-SubgridCondensation{PrescribedStatistics{Float64}}(PrescribedStatistics{Float64}(0.0001))
+SubgridCondensation{PrescribedStatistics{Float64}, CloudCondensationOnly}(PrescribedStatistics{Float64}(0.0001), CloudCondensationOnly())
 ```
 """
-struct SubgridCondensation{S}
+struct SubgridCondensation{S, P}
     "Source of the subgrid statistics of the vapor excess, passed to `supersaturation_statistics`"
     statistics :: S
+    "The P3 processes that read the distribution"
+    processes :: P
 end
 
+SubgridCondensation(statistics; processes=CloudCondensationOnly()) =
+    SubgridCondensation(statistics, validate_subgrid_processes(processes))
+
 Adapt.adapt_structure(to, condensation::SubgridCondensation) =
-    SubgridCondensation(Adapt.adapt(to, condensation.statistics))
+    SubgridCondensation(Adapt.adapt(to, condensation.statistics), condensation.processes)
 
 #####
 ##### The cell-averaged excess over zero of a Gaussian vapor excess
 #####
 
 # Γ(μ, σ) = σ G(μ/σ) - μ = σ [φ(Q) - Q Φ(-Q)], Q = μ/σ, written without the cancellation of
-# σ G(Q) - μ for large Q. The spread is floored at a tiny value so that σ = 0 gives Γ = 0 and the
-# rate is smooth in σ; `max(0, ⋅)` removes round-off below zero.
-#
-# Beyond |Q| = 40 the Gaussian tail is below round-off in Float64 (and Float32), and Γ is its limit,
-# max(0, -μ): 0 for Q > 40 and -μ for Q < -40. Q is clamped inside the formula, so that an
-# overflowing Q (σ → 0, or a huge evaporation shift) never forms ∞ ⋅ 0.
+# σ G(Q) - μ for large Q. The spread is floored at the round-off of μ (`standard_score`), so that σ = 0 gives
+# Γ = max(0, -μ) with a finite Q; `max(0, ⋅)` removes round-off below zero.
 @inline function gaussian_excess_correlation(μ, σ, arithmetic = IEEEArithmetic())
     FT = typeof(μ)
-    σ₊ = @withmath arithmetic max(σ, floatmin(FT) / eps(FT))
-    Q = @withmath arithmetic μ / σ₊
-    Qᵐᵃˣ = convert(FT, 40)
-    Qᶜ = clamp(Q, -Qᵐᵃˣ, Qᵐᵃˣ)
-    φ = @withmath arithmetic exp(-Qᶜ^2 / 2) / sqrt(2 * FT(π))
-    Φ⁻ = @withmath arithmetic erfc(Qᶜ / sqrt(FT(2))) / 2
-    tail = ifelse(Q > Qᵐᵃˣ, zero(FT), -μ)
-    return max(0, ifelse(abs(Q) > Qᵐᵃˣ, tail, σ₊ * (φ - Qᶜ * Φ⁻)))
+    Q = standard_score(μ, zero(FT), σ)
+    σ̃ = max(σ, eps(FT) * abs(μ) + floatmin(FT)) # the width of `standard_score`
+    φ = @withmath arithmetic exp(-Q^2 / 2) / sqrt(2 * FT(π))
+    Φ⁻ = @withmath arithmetic erfc(Q / sqrt(FT(2))) / 2
+    return max(0, σ̃ * (φ - Q * Φ⁻))
 end
 
 """
@@ -122,9 +123,9 @@ true
     FT = typeof(μ)
     a = map(x -> convert(FT, x), statistics.a)
     μᵖ = map(x -> convert(FT, x), statistics.μ)
-    σᵖ = map(x -> convert(FT, x), statistics.σ)
-    plume_mean = sum(map(*, a, μᵖ))
-    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - plume_mean, σᵢ, arithmetic), a, μᵖ, σᵖ)
+    σ = map(x -> convert(FT, x), statistics.σ)
+    μ̄ = sum(map(*, a, μᵖ))
+    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - μ̄, σᵢ, arithmetic), a, μᵖ, σ)
     return sum(terms)
 end
 
@@ -138,12 +139,13 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return what the `condensation` option of P3 reads on the grid, as an object passed to the P3
 kernels and then to [`subgrid_supersaturation_statistics`](@ref Breeze.Microphysics.PredictedParticleProperties.subgrid_supersaturation_statistics).
 `nothing` for [`GridMeanCondensation`](@ref); the closure, its fields and
-`supersaturation_statistics_model_fields(model)` for [`SubgridCondensation`](@ref).
+`supersaturation_statistics_model_fields(statistics, model, specific_tracers)` for [`SubgridCondensation`](@ref).
 """
-subgrid_supersaturation_fields(::GridMeanCondensation, model) = nothing
+subgrid_supersaturation_fields(::GridMeanCondensation, model; specific_tracers=false) = nothing
 
-subgrid_supersaturation_fields(::SubgridCondensation, model) =
-    (model.closure, model.closure_fields, AM.supersaturation_statistics_model_fields(model))
+subgrid_supersaturation_fields(condensation::SubgridCondensation, model; specific_tracers=false) =
+    (model.closure, model.closure_fields,
+     AM.supersaturation_statistics_model_fields(condensation.statistics, model, specific_tracers))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -166,6 +168,12 @@ Return the subgrid statistics of cell `(i, j, k)` that the `condensation` option
 @inline seed_vapor(aerosol, Γ, qᵛ) = qᵛ
 @inline seed_vapor(::Nothing, ::Nothing, qᵛ) = qᵛ
 @inline seed_vapor(::Nothing, Γ, qᵛ) = qᵛ + Γ
+@inline seed_vapor(aerosol, Γ, qᵛ, ::Nothing) = seed_vapor(aerosol, Γ, qᵛ)
+@inline seed_vapor(aerosol, Γ, qᵛ, distribution) = qᵛ
+
+@inline p3_activation_vapor(p3, Γ, qᵛ, qᵛ⁺ˡ, distribution) =
+    activation_vapor(distribution, seed_vapor(p3.aerosol, Γ, qᵛ, distribution), qᵛ⁺ˡ,
+                     activation_relative_threshold(p3.aerosol, p3))
 
 #####
 ##### The `condensation` keyword of P3
@@ -188,15 +196,15 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 Return the subgrid supersaturation correlation Γ [kg kg⁻¹] of a cell: the amount added to the
 grid-mean vapor excess `qᵛ - qᵛ⁺ˡ` in the condensation and evaporation of cloud liquid. The
 arguments are the `condensation` option of P3 and the `statistics` it formed for the cell, the
-vapor, saturation and cloud liquid mass fractions, the temperature `T`, pressure `P` and density
-`ρ` that P3 evaluates its rates with, and the thermodynamic `constants`. For
+vapor, saturation and cloud liquid mass fractions, the moisture mass fractions `q`, the temperature `T`,
+pressure `p` and density `ρ` that P3 evaluates its rates with, and the thermodynamic `constants`. For
 [`GridMeanCondensation`](@ref) the result is `nothing` and P3 uses the grid-mean vapor excess
 unchanged.
 
 ```jldoctest
 julia> using Breeze.Microphysics.PredictedParticleProperties: cloud_condensation_correlation, cloud_vapor_excess, GridMeanCondensation
 
-julia> Γ = cloud_condensation_correlation(GridMeanCondensation(), nothing, 1e-2, 1.1e-2, 0.0, 285.0, 9e4, 1.1, nothing)
+julia> Γ = cloud_condensation_correlation(GridMeanCondensation(), nothing, 1e-2, 1.1e-2, 0.0, nothing, 285.0, 9e4, 1.1, nothing)
 
 julia> cloud_vapor_excess(Γ, -1e-3)
 -0.001
@@ -205,12 +213,12 @@ julia> cloud_vapor_excess(0.5, -1.0)
 -0.5
 ```
 """
-@inline cloud_condensation_correlation(::GridMeanCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, T, P, ρ, constants,
+@inline cloud_condensation_correlation(::GridMeanCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, q, T, p, ρ, constants,
                                        arithmetic = IEEEArithmetic()) = nothing
 
 # Subgrid condensation. The statistics are those of the saturation excess of total water,
 # s = qᵗ - qᵛ⁺ˡ(Tˡ), which in P3's linearization is s = δqᵛ⁺ˡ + ξˡ qᶜˡ: the vapor excess plus the
-# vapor the cloud liquid would return, ξˡ = 1 + ℒˡ ∂qᵛ⁺ˡ/∂T / cᵖᵈ accounting for the cooling by
+# vapor the cloud liquid would return, ξˡ = 1 + ℒˡ ∂qᵛ⁺ˡ/∂T / cᵖᵐ accounting for the cooling by
 # its evaporation. Cloud liquid is taken to lie where s > 0, shaped as the equilibrium condensate
 # s⁺ / ξˡ: locally qᶜˡ = λ s⁺ / ξˡ with λ = ξˡ q̄ᶜˡ / ⟨s⁺⟩, so that the local vapor excess is
 # s - λ s⁺ where s > 0 and s, with no liquid to evaporate, elsewhere. Locally cloud liquid changes
@@ -224,20 +232,22 @@ julia> cloud_vapor_excess(0.5, -1.0)
 # cloud liquid s̄ = μ and only supersaturated air condenses. As σ → 0, μ + Γ → max(μ, -ξˡ q̄ᶜˡ):
 # the grid-mean rate, with evaporation no faster than ωˡ ξˡ q̄ᶜˡ (all the liquid relaxing at
 # the droplets' rate εˡ = ωˡ ξˡ).
-@inline function cloud_condensation_correlation(::SubgridCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ,
-                                                T, P, ρ, constants, arithmetic = IEEEArithmetic())
-    ξˡ = p3_liquid_psychrometric_correction(qᵛ⁺ˡ, T, constants, arithmetic)
+@inline function cloud_condensation_correlation(condensation::SubgridCondensation, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ,
+                                                q, T, p, ρ, constants, arithmetic = IEEEArithmetic())
+    ξˡ = p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants, arithmetic)
     μ = qᵛ - qᵛ⁺ˡ
     s̄ = μ + ξˡ * max(0, qᶜˡ)
-    return subgrid_vapor_excess_correlation(statistics, s̄, arithmetic)
+    cell = (; vapor_excess = μ, saturation_excess = s̄, ξˡ, qᵛ, qᵛ⁺ˡ, qᶜˡ, T, p, ρ, arithmetic)
+    return vapor_excess_correlation(condensation.statistics, statistics, cell)
 end
 
-# ξˡ = 1 + ℒˡ ∂qᵛ⁺ˡ/∂T / cᵖᵈ, with P3's dry-air heat capacity convention
-@inline function p3_liquid_psychrometric_correction(qᵛ⁺ˡ, T, constants, arithmetic = IEEEArithmetic())
-    FT = typeof(T)
-    Rᵛ = FT(vapor_gas_constant(constants))
+@inline vapor_excess_correlation(source, statistics, cell) =
+    subgrid_vapor_excess_correlation(statistics, cell.saturation_excess, cell.arithmetic)
+
+# ξˡ = 1 + ℒˡ ∂qᵛ⁺ˡ/∂T / cᵖᵐ, with the mixture heat capacity of the closure's distribution
+@inline function p3_liquid_psychrometric_correction(qᵛ⁺ˡ, q, T, constants, arithmetic = IEEEArithmetic())
     ℒˡ = vaporization_latent_heat(constants, T)
-    cᵖᵈ = p3_dry_air_heat_capacity(constants, FT)
-    dqᵛ⁺ˡ_dT = @withmath arithmetic qᵛ⁺ˡ * ℒˡ / (Rᵛ * T^2)
-    return @withmath arithmetic 1 +  ℒˡ * dqᵛ⁺ˡ_dT / cᵖᵈ
+    cᵖᵐ = mixture_heat_capacity(q, constants)
+    ∂qᵛ⁺ˡ∂T = qᵛ⁺ˡ * ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface())
+    return @withmath arithmetic 1 + ℒˡ * ∂qᵛ⁺ˡ∂T / cᵖᵐ
 end

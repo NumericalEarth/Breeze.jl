@@ -42,8 +42,7 @@ function single_cell_rates(p3, constants; T, p = 9e4, S, qᶜˡ = 0, nᶜˡ = 0,
                                      nothing, PPP.GridLiquidRelaxationStage(1, 1, 1, G, stage))
     qᵛ⁺ˡ = saturation_specific_humidity(T, ρ, constants, PlanarLiquidSurface())
     # The psychrometric correction ξˡ: condensing `x / ξˡ` removes the vapor excess `x`
-    ξˡ = PPP.liquid_psychrometric_correction(constants, PPP.vaporization_latent_heat(constants, T), qᵛ⁺ˡ,
-                                             FT(PPP.vapor_gas_constant(constants)), T)
+    ξˡ = PPP.liquid_psychrometric_correction(constants, PPP.vaporization_latent_heat(constants, T), qᵛ⁺ˡ, T)
     return (; rates, vapor_excess = qᵛ - qᵛ⁺ˡ, supersaturation = (qᵛ - qᵛ⁺ˡ) / qᵛ⁺ˡ, T, ξˡ)
 end
 

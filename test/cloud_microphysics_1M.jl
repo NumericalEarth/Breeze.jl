@@ -639,6 +639,7 @@ end
         ρqʳ⁰ = column(μ.ρqʳ)
         ρθ⁰ = column(ρθ)
         Breeze.TimeSteppers.scalar_substep!(model, Δt, Δt, Breeze.RoundToNearest())
+        Breeze.TimeSteppers.acoustic_stage_implicit_solves!(model, Δt)
         Δρqʳ = column(μ.ρqʳ) .- ρqʳ⁰
         Δρθ = column(ρθ) .- ρθ⁰
         @test maximum(abs.(Δρqʳ)) > 0

@@ -5,7 +5,9 @@ using Breeze.BoundaryConditions: BulkDrag, DefaultGustiness, TKEGustiness, mater
                                   surface_layer_state
 using Breeze.AtmosphereModels: total_density
 using Oceananigans
+using Breeze.TurbulenceClosures: per_column_closure
 using Oceananigans.BoundaryConditions: getbc
+using Oceananigans.Grids: ColumnEnsembleSize
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.TurbulenceClosures: SmagorinskyLilly
 using GPUArraysCore: @allowscalar
@@ -90,6 +92,14 @@ end
     @test bottom_gustiness(model.moisture_density) isa TKEGustiness{FT}
     @test bottom_gustiness(model.momentum.ρu) isa TKEGustiness{FT}
     @test bottom_gustiness(model.momentum.ρv) isa TKEGustiness{FT}
+    @test bottom_gustiness(thermodynamic_density(model)) isa TKEGustiness{FT}
+
+    # Coefficients that vary from column to column
+    size = ColumnEnsembleSize(Nz=27, ensemble=(2, 1), Hz=3)
+    ensemble_grid = RectilinearGrid(default_arch, FT; size, z=(0, 1998), topology=(Flat, Flat, Bounded))
+    closures = reshape([TKEBasedTurbulenceClosure(FT; minimum_tke) for minimum_tke in (1e-6, 1e-5)], 2, 1)
+    model = surface_flux_model(ensemble_grid; closure=per_column_closure(ensemble_grid, closures))
+    @test bottom_gustiness(model.momentum.ρu) isa TKEGustiness{FT}
     @test bottom_gustiness(thermodynamic_density(model)) isa TKEGustiness{FT}
 
     for closure in (SmagorinskyLilly(), nothing)
