@@ -1035,7 +1035,6 @@ end
 
 @inline tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields) =
     tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, closure_fields.subgrid_cloud, closure_fields)
-
 @inline tke_buoyancy_productionᶜᶜᶜ(i, j, k, grid, ::Nothing, closure_fields) =
     ℑbzᵃᵃᶜ(i, j, k, grid, buoyancy_productionᶜᶜᶠ, closure_fields.Kᶜ, closure_fields.N²)
 

@@ -153,7 +153,6 @@ so the relaxation keeps its bounds.
 # Without a placement (grid mean, `CloudCondensationOnly`) the equilibrium condensate does not depend on the cloud.
 @inline cloud_relaxation_target(::Nothing, Γ, saturation_excess, ξˡ, q₀, w, p3, args...) =
     liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ, p3.arithmetic)
-
 @inline cloud_relaxation_target(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ) =
     end_of_stage_cloud_equilibrium(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ).equilibrium
 

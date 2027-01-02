@@ -183,14 +183,12 @@ end
 # that of the droplets' diffusional growth, or εˡ = ξˡ / τ so that ωˡ = εˡ / ξˡ = 1 / τ.
 @inline cloud_relaxation_coefficient(::DiffusionalGrowthRelaxation, p3, ξˡ, args...) =
     cloud_vapor_relaxation_coefficient(p3, args...)
-
 @inline cloud_relaxation_coefficient(::CondensationTimescaleRelaxation, p3, ξˡ, args...) =
     ξˡ / convert(typeof(ξˡ), p3.cloud.condensation_timescale)
 
 # The phase relaxation rate ωˡ of cloud liquid from its relaxation coefficient
 @inline cloud_phase_relaxation_rate(::DiffusionalGrowthRelaxation, p3, coefficients) =
     @withmath p3.arithmetic coefficients.cloud_relaxation / coefficients.ξˡ
-
 @inline cloud_phase_relaxation_rate(::CondensationTimescaleRelaxation, p3, coefficients) =
     1 / convert(typeof(coefficients.ξˡ), p3.cloud.condensation_timescale)
 

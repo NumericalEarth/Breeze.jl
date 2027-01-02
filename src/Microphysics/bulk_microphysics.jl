@@ -502,7 +502,6 @@ AtmosphereModels.instantaneous_phase_relaxation(bμp::BulkMicrophysics) =
 
 @inline AtmosphereModels.phase_relaxation_rates(i, j, k, grid, bμp::BulkMicrophysics, μ, 𝒰, constants) =
     AtmosphereModels.phase_relaxation_rates(i, j, k, grid, bμp.cloud_formation, μ, 𝒰, constants)
-
 @inline AtmosphereModels.phase_relaxation_rates(i, j, k, grid, cloud_formation::NonEquilibriumCloudFormation, μ, 𝒰, constants) =
     AtmosphereModels.uniform_phase_relaxation_rates(grid, cloud_formation)
 

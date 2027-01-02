@@ -11,7 +11,6 @@ using SpecialFunctions: erfc
 
 @inline bottom_boundary_flux(bc::BoundaryCondition{<:Flux}, i, j, grid, c, args...) =
     total_boundary_flux(bc, Bottom(), i, j, 1, grid, c, args...)
-
 @inline bottom_boundary_flux(bc, i, j, grid, c, args...) = zero(grid)
 
 @inline exner_exponent_moisture_derivative(::DryExponent, R̂, ĉᵖ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ) = zero(R̂)
@@ -285,7 +284,6 @@ end
 
 @inline tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields, closure_fields, u, v) =
     shear_production(i, j, k, grid, closure_fields.Kᵘ, u, u, v, v)
-
 @inline tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, u, v) =
     @inbounds fields.cloud.P[i, j, k]
 
@@ -334,7 +332,6 @@ end
 #####
 
 @inline buoyancy_sink_tke(i, j, k, grid, fields, closure, e) = @inbounds max(e[i, j, k], closure.minimum_tke)
-
 @inline buoyancy_sink_tke(i, j, k, grid, ::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, e) =
     applied_flux_buoyancy_sink_tke(i, j, k, grid, closure, e)
 
@@ -904,9 +901,7 @@ end
 # The rates of the cells of face k computed from the state, or read from the subgrid cloud fields `cl` that store them
 @inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s) =
     saturated_response_shares(tₑ, aʷ, cell_phase_relaxation_rates(i, j, k, grid, s), cell_phase_relaxation_rates(i, j, k-1, grid, s))
-
 @inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s, cl) = (one(tₑ), zero(tₑ), zero(tₑ))
-
 @inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s, cl) =
     saturated_response_shares(tₑ, aʷ, stored_phase_relaxation_rates(cl, i, j, k, grid, s),
                               stored_phase_relaxation_rates(cl, i, j, k-1, grid, s))

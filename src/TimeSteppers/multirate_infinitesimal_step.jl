@@ -593,9 +593,7 @@ closure_stage(ts, storage) = Ref(multirate_stage(ts.tableau, ts.slow_stage_weigh
 # fields and the closure's conversions those of Yᵢ₋₁ (see `closure_before_stage_combination!`).
 closure_before_stage_recombination!(ts::MultirateInfinitesimalStep, model, Δt_stage) =
     closure_before_stage_recombination!(ts.closure_storage, ts, model, Δt_stage)
-
 closure_before_stage_recombination!(::Nothing, ts, model, Δt_stage) = nothing
-
 closure_before_stage_recombination!(closure_storage, ts, model, Δt_stage) =
     closure_before_stage_combination!(model.closure_fields, model.closure, model, Δt_stage, stage_recombination(ts))
 

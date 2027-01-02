@@ -21,7 +21,6 @@
 
 tke_transport(::Nothing) = nothing
 tke_transport(distribution) = distribution.tke_transport
-
 tke_transport_fields(grid, ::Nothing) = NamedTuple()
 
 compute_tke_transport_velocity!(fields, transport, closure, model) = nothing
@@ -125,6 +124,5 @@ end
     upwind_tke_flux_divergence(i, j, k, grid, tke_transport_velocity(fields), ρe, ρ)
 
 @inline upwind_tke_flux_divergence(i, j, k, grid, ::Nothing, ρe, ρ) = zero(grid)
-
 @inline upwind_tke_flux_divergence(i, j, k, grid, wᵉ, ρe, ρ) =
     - (upwind_tke_fluxᶜᶜᶠ(i, j, k+1, grid, wᵉ, ρe, ρ) - upwind_tke_fluxᶜᶜᶠ(i, j, k, grid, wᵉ, ρe, ρ)) / Δzᶜᶜᶜ(i, j, k, grid)

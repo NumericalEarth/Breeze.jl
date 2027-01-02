@@ -195,7 +195,6 @@ function implicit_stage_solves!(model, Δt_stage)
 end
 
 solve_stage_fields!(model, names, Δt) = solve_stage_fields!(model, names, Δt, model.timestepper.implicit_solver)
-
 solve_stage_fields!(model, names, Δt, ::Nothing) = nothing
 
 function solve_stage_fields!(model, names, Δt, implicit_solver)

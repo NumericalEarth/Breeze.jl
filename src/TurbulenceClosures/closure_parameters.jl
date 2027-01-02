@@ -53,7 +53,6 @@ function keyword_scalars(Component, FT, defaults::NamedTuple, kw)
 end
 
 component_from_keywords(Component, FT, defaults::NamedTuple, kw) = Component{FT}(keyword_scalars(Component, FT, defaults, kw)...)
-
 component_from_keywords(Component, FT, defaults::NamedTuple, kw, structural...) =
     Component(keyword_scalars(Component, FT, defaults, kw)..., structural...)
 

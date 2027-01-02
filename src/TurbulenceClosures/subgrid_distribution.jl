@@ -407,7 +407,6 @@ end
 # The potential temperature density is per continuity density (the dry density on `CompressibleDynamics`), the water
 # densities per total density
 @inline distributed_water_potential_temperature(s, grid, ::AllCondensate) = SpecificValue(s.ρθ, s.ρᵈ)
-
 @inline distributed_water_potential_temperature(s, grid, condensate) =
     DistributedWaterPotentialTemperature(s.ρθ, s.ρᵈ, s.ρ, s.ρqᵛᵉ, condensate, s.p, grid, s.microphysics, s.microphysical_fields, s.constants,
                                          s.exner_exponent, s.standard_pressure)

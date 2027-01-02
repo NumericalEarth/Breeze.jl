@@ -15,13 +15,9 @@ function multirate_substepper(grid, ::AnelasticDynamics, prognostic_fields; kw..
 end
 
 step_start_storage(grid, ::Nothing, tableau, relinearize_stages) = nothing
-
 multirate_post_loop_scalar_tendencies(::Nothing, post_loop_scalar_tendencies) = false
-
 transport_density_accumulator_storage(::Nothing, storage, grid, U⁰, fold, s) = ()
-
-fast_tendency_storage(::AccumulatorStorage, ::PreLoopScalarTendencies, grid, prognostic_fields, dynamics, ::Nothing,
-                      moisture_forcing_names) = nothing
+fast_tendency_storage(::AccumulatorStorage, ::PreLoopScalarTendencies, grid, prognostic_fields, dynamics, ::Nothing, moisture_forcing_names) = nothing
 
 AtmosphereModels.slow_dynamics(::MultirateInfinitesimalStep, dynamics::AnelasticDynamics) = dynamics
 

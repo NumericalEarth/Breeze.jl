@@ -766,7 +766,6 @@ materialize_closure_stage_storage(timestepper, closure_fields, closure, grid) = 
 
 build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics) =
     build_closure_fields(grid, clock, scalar_names, boundary_conditions, closure)
-
 build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closures::Tuple, microphysics) =
     map(closure -> build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics), closures)
 

@@ -62,10 +62,8 @@ end
 @inline mixing_rate(::Val{false}, statistics, FT) = zero(FT)
 
 @inline subgrid_process_distribution(::GridMeanCondensation, args...) = nothing
-
 @inline subgrid_process_distribution(condensation::SubgridCondensation, args...) =
     subgrid_process_distribution(condensation.processes, args...)
-
 @inline subgrid_process_distribution(::CloudCondensationOnly, args...) = nothing
 
 @inline function subgrid_process_distribution(processes::AllProcesses, statistics, qᵛ, qᵛ⁺ˡ, qᶜˡ, q, T, constants,
@@ -174,7 +172,6 @@ const gauss_hermite_weights = (0.37301225767907614, 0.11723990766175905, 0.00963
 
 @inline departed_liquid_moment(d::NamedTuple{names}, β, threshold, γ = zero(β)) where names =
     departed_liquid_moment(Val(:ν ∈ names), d, β, threshold, γ)
-
 @inline departed_liquid_moment(::Val{false}, d, β, threshold, γ) = placed_cloud_liquid_moment(d, β, threshold, γ)
 
 # The rates of the placement select between forms of a cell with `ifelse` elsewhere, but the quadratures of a form
@@ -396,7 +393,6 @@ end
 end
 
 @inline placed_condensation_correlation(::Nothing, Γ) = Γ
-
 @inline placed_condensation_correlation(d, Γ) = placed_condensation_correlation(d, Γ, d.saturated_density)
 
 # Of the distribution `d`, in one quadrature over its saturated part: the 4/3 moment of the saturation excess, over the scale
@@ -466,7 +462,6 @@ end
 
 @inline subgrid_autoconversion_rate(::Nothing, p3, qᶜˡ, Nᶜˡ, ρ, qʳ) =
     rain_autoconversion_rate(p3, qᶜˡ, Nᶜˡ, ρ, qʳ)
-
 @inline subgrid_autoconversion_rate(d, p3, qᶜˡ, Nᶜˡ, ρ, qʳ) =
     subgrid_autoconversion_rate(p3.warm_rain_scheme, d, p3, qᶜˡ, Nᶜˡ, ρ, qʳ)
 
@@ -483,7 +478,6 @@ end
 end
 
 @inline subgrid_accretion_rate(::Nothing, p3, qᶜˡ, qʳ, ρ) = rain_accretion_rate(p3, qᶜˡ, qʳ, ρ)
-
 @inline subgrid_accretion_rate(d, p3, qᶜˡ, qʳ, ρ) =
     subgrid_accretion_rate(p3.warm_rain_scheme, d, p3, qᶜˡ, qʳ, ρ)
 

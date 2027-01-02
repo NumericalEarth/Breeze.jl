@@ -44,6 +44,5 @@ Base.show(io::IO, shear::GridMeanShear) =
 
 @inline effective_shear_squaredᶜᶜᶠ(i, j, k, grid, closure, velocities, e, ℓ) =
     effective_shear_squaredᶜᶜᶠ(i, j, k, grid, closure.shear, closure, velocities, e, ℓ)
-
 @inline effective_shear_squaredᶜᶜᶠ(i, j, k, grid, ::GridMeanShear, closure, velocities, e, ℓ) =
     shearᶜᶜᶠ(i, j, k, grid, velocities.u, velocities.v)
