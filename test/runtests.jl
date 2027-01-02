@@ -75,6 +75,7 @@ if Sys.isapple() && get(ENV, "GITHUB_ACTIONS", "false") == "true"
             "acoustic_substepping_components",
             "acoustic_substepping_open_boundaries",
             "acoustic_substepping_stability",
+            "cartesian_vertical_momentum",
             "forcing_and_boundary_conditions",
             "multi_region_atmosphere_model",
             "multirate_infinitesimal_step",
