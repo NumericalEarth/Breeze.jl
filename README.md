@@ -187,4 +187,15 @@ If you're new to both, Breeze is a great entry point—and the skills you develo
 
 If you use Breeze for research, teaching, or fun, we'd be grateful if you give credit by citing the corresponding Zenodo record, e.g.,
 
-> Wagner, G. L. et al. (2026). NumericalEarth/Breeze.jl. Zenodo. DOI:[10.5281/zenodo.18050353](https://doi.org/10.5281/zenodo.18050353)
+> Wagner, G. L. et al. (2026). Breeze.jl: Fast and friendly Julia software for atmospheric fluid dynamics on CPUs and GPUs. Zenodo. DOI:[10.5281/zenodo.18050353](https://doi.org/10.5281/zenodo.18050353)
+
+```bibtex
+@software{Breeze.jl,
+  author    = {Wagner, Gregory L. and Constantinou, Navid C. and Giordano, Mos{\`e} and Cheng, Kai-Yuan and Rosevear, Madelaine G. and Bischoff, Tobias},
+  title     = {{Breeze.jl: Fast and friendly Julia software for atmospheric fluid dynamics on CPUs and GPUs}},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.18050353},
+  url       = {https://doi.org/10.5281/zenodo.18050353}
+}
+```
