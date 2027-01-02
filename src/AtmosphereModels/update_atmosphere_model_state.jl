@@ -731,8 +731,8 @@ compute_closure_tendencies!(Gⁿ, closure_fields::Tuple, closures::Tuple, model)
 
 # Every Breeze time stepper calls these hooks in each stage, in this order. A component that needs them adds methods for
 # its fields. `combination` says how the time stepper forms the stage (see below), Δt is the time step of the stage, and
-# `scratch = (ρu, ρv)` is the storage of the horizontal momentum tendencies, which is free from the solves of a stage to
-# the next evaluation of the tendencies.
+# `scratch` is the storage of the tendencies, whose ρu and ρv are free from the solves of a stage to the next evaluation of
+# the tendencies.
 closure_before_stage_combination!(closure_fields, closure, model, Δt, combination) = nothing
 closure_before_implicit_solve!(closure_fields, closure, model, name, scratch) = nothing
 closure_after_first_solves!(closure_fields, closure, model, Δt) = nothing

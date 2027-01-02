@@ -17,8 +17,7 @@ function implicit_solves_with_closure_hooks!(solve!, solved, after_tracer_solves
     closure = model.closure
     closure_fields = model.closure_fields
     names = keys(prognostic_fields(model))
-    Gⁿ = model.timestepper.Gⁿ
-    scratch = (ρu = Gⁿ.ρu, ρv = Gⁿ.ρv) # the stage has applied its tendencies
+    scratch = model.timestepper.Gⁿ # the stage has applied its tendencies
     θ = thermodynamic_density_name(model.formulation)
 
     first = filter(name -> AtmosphereModels.solved_before_other_variables(closure, name), names)
