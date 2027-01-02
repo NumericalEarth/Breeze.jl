@@ -137,6 +137,10 @@ const TerrainFollowingGrid = AbstractUnderlyingGrid{<:Any, <:Any, <:Any, <:Ocean
     TerrainFollowingVerticalDiscretization(Oceananigans.Grids.cpu_face_constructor_r(grid);
                                             formulation = Oceananigans.Architectures.on_architecture(Oceananigans.Architectures.CPU(), grid.z.formulation))
 
+# Oceananigans writes a grid's vertical coordinate into its output files as `Name(faces)` and, when
+# it rebuilds the grid from a file, constructs only the names it knows.
+Oceananigans.OutputWriters.serialized_output_callable(::Type{TerrainFollowingVerticalDiscretization}) = true
+
 @inline Oceananigans.Operators.σⁿ(i, j, k, grid::TerrainFollowingGrid, ℓx, ℓy, ℓz) =
     terrain_following_σ(i, j, k, grid, grid.z.formulation, ℓx, ℓy, ℓz)
 

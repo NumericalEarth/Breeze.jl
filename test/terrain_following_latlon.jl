@@ -377,5 +377,13 @@ using Test
         end
     end
 
+    @testset "The vertical coordinate survives output serialization" begin
+        z = TerrainFollowingVerticalDiscretization(collect(range(0, 30000.0, length=9)))
+        serialized = Oceananigans.OutputWriters.serialize_vertical_coordinate(z)
+        rebuilt = Oceananigans.OutputWriters.materialize_serialized_output(serialized)
+        @test rebuilt isa TerrainFollowingVerticalDiscretization
+        @test rebuilt.cᵃᵃᶠ == z.cᵃᵃᶠ
+    end
+
 end
 end
