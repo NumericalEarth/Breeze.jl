@@ -13,6 +13,8 @@ end
 
 Adapt.@adapt_structure PerColumnCoefficient
 
+coefficient_float_type(::Type{<:PerColumnCoefficient{A}}) where A = eltype(A)
+
 Base.summary(c::PerColumnCoefficient) = string("PerColumnCoefficient of ", summary(c.values))
 Base.show(io::IO, c::PerColumnCoefficient) = print(io, summary(c))
 

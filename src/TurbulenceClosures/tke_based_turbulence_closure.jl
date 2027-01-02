@@ -489,15 +489,17 @@ const TKE_NAME = :ρe
 
 Oceananigans.TurbulenceClosures.closure_required_tracers(::FlavorOfTKEClosure) = tuple(TKE_NAME)
 
-# Bulk surface fluxes constructed without a gustiness take theirs from the subgrid TKE
-# next to the wall, in the floating-point type of the closure
-const TKEClosureOf{FT} = TKEBasedTurbulenceClosure{<:Any, <:Any, <:Any, <:Any, FT} where FT
+# Bulk surface fluxes constructed without a gustiness take theirs from the subgrid TKE next to the wall, in the
+# floating-point type of the closure's coefficients, which are numbers or `PerColumnCoefficient`s of type `C`
+const TKEClosureOf{C} = TKEBasedTurbulenceClosure{<:Any, <:Any, <:Any, <:Any, C} where C
 
-AtmosphereBoundaryConditions.materialize_gustiness(::DefaultGustiness, ::TKEClosureOf{FT}) where FT =
-    TKEGustiness(FT)
+coefficient_float_type(::Type{FT}) where FT <: Number = FT
 
-AtmosphereBoundaryConditions.materialize_gustiness(::DefaultGustiness, ::AbstractArray{<:TKEClosureOf{FT}}) where FT =
-    TKEGustiness(FT)
+AtmosphereBoundaryConditions.materialize_gustiness(::DefaultGustiness, ::TKEClosureOf{C}) where C =
+    TKEGustiness(coefficient_float_type(C))
+
+AtmosphereBoundaryConditions.materialize_gustiness(::DefaultGustiness, ::AbstractArray{<:TKEClosureOf{C}}) where C =
+    TKEGustiness(coefficient_float_type(C))
 
 function Utils.with_tracers(tracer_names, closure::FlavorOfTKEClosure)
     TKE_NAME ∈ tracer_names ||
