@@ -576,11 +576,9 @@ AtmosphereModels.stage_count(ts::MultirateInfinitesimalStep) = number_of_stages(
 
 function stage_recombination(ts::MultirateInfinitesimalStep)
     i = ts.stage[].index
-    (; α, β, γ, d) = ts.tableau
-    w = ntuple(j -> α[i, j] + γ[i, j], i - 1)
-    state_weights = (1 - sum(w; init = zero(eltype(d))), w...)
+    (; β, d) = ts.tableau
     tendency_weights = ntuple(j -> β[i, j] / d[i], i)
-    return StageRecombination(i, length(d), state_weights, tendency_weights, ts.Uⁿ)
+    return StageRecombination(i, length(d), tendency_weights)
 end
 
 # Before the stage's forcing is assembled, with Yᵢ₋₁ still in the prognostic fields. Only the stages of a model that
@@ -1930,7 +1928,6 @@ function store_outer_step_state!(ts::MultirateInfinitesimalStep, model)
     map(ts.Uⁿ, prognostic_fields(model)) do uⁿ, u
         launch!(arch, grid, stage_assembly_parameters(model, u), _store_outer_step_state!, uⁿ, u)
     end
-    store_step_start_momentum_halos!(ts.Uⁿ, model)
     return nothing
 end
 

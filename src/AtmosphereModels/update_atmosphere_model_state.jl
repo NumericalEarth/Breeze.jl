@@ -751,30 +751,26 @@ solved_before_other_variables(closure, name) = false
 #     Yᵢ = Σⱼ wᵢⱼ Yⱼ + Δt Σⱼ bᵢⱼ Gⱼ,   Σⱼ wᵢⱼ = 1,
 #
 # where a weight can be negative. This is the general case, a multirate infinitesimal step.
-struct StageRecombination{W, B, U}
+struct StageRecombination{B}
     stage :: Int
     stages :: Int
-    state_weights :: W    # (wᵢ₀, …, wᵢ,ᵢ₋₁)
     tendency_weights :: B # (bᵢ₁, …, bᵢᵢ)
-    step_start_state :: U # Uⁿ, with the halos of its horizontal momentum if the model `uses_earlier_stages`
 end
 
 # Yᵢ = Uⁿ + Δt Gᵢ: every stage of Wicker–Skamarock RK3
 struct StepStartCombination end
 
 # Yᵢ = (1 - α) Uⁿ + α (Yᵢ₋₁ + Δt Gᵢ): every stage of SSP RK3, where Δt is the time step of the whole step
-struct ConvexCombination{A, U, G}
+struct ConvexCombination{A}
     α :: A
-    step_start_state :: U
-    tendencies :: G
 end
 
 # The number of stages that a component has to size its storage for: none, if no stage depends on the ones before it
 # otherwise than through the state
 stage_count(timestepper) = 0
 
-# Whether a component keeps something of each stage for the later ones, or compares a stage with the start of the step.
-# The time stepper then stores the halos of the horizontal momentum of Uⁿ, and its stages have integer indices
+# Whether a component keeps something of each stage for the later ones. The stages of the time stepper then have integer
+# indices
 uses_earlier_stages(closure) = false
 uses_earlier_stages(closures::Tuple) = any(uses_earlier_stages, closures)
 

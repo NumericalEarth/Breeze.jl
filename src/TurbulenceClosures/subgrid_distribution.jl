@@ -228,12 +228,13 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
                w′θˡⁱ′ = ZFaceField(grid), w′qᵗ′ = ZFaceField(grid),
                scalar_variance_transport_fields(grid, distribution.variance_transport)...)
 
-    # Only an evaluation of the closure fields reads its time scale τ, and a stage forms and uses up `stage_combination`
-    # between two evaluations: one field holds both, unless a budget reads the combination after the next evaluation
+    # Only an evaluation of the closure fields reads its time scale τ, and a stage forms and uses up
+    # `after_solves_heating` between two evaluations: one field holds both, unless a budget reads the heating after the
+    # next evaluation
     cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid),
              vapor_excess_statistics_fields(grid, Val(subgrid_condensation))...,
              applied_flux_conversion_fields(grid, energetics, microphysics)...,
-             stage_combination = budgeted ? CenterField(grid) : moments.τ,
+             after_solves_heating = budgeted ? CenterField(grid) : moments.τ,
              stored_water = stored_water_fields(grid, distribution),
              phase_relaxation_fields(grid, microphysics)...,
              latent_correction_fields(grid, stratification, microphysics)...,
@@ -246,13 +247,12 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
     return SubgridCloudFields(energetics, moments, cloud, presolve, budget, stored_stage_fields(grid, stages))
 end
 
-# The exchange of energy with the resolved flow that the tendencies of each stage but the last were built with, its
-# combination in the current stage, and the momentum of the states after the first
+# The exchange of energy with the resolved flow that the tendencies of each stage but the last were built with, and its
+# combination in the current stage
 function stored_stage_fields(grid, stages)
     stages == 0 && return nothing
     exchange = ntuple(_ -> CenterField(grid), stages - 1)
-    momentum = ntuple(_ -> (ρu = XFaceField(grid), ρv = YFaceField(grid)), stages - 1)
-    return (; exchange, recombined_exchange = CenterField(grid), momentum)
+    return (; exchange, recombined_exchange = CenterField(grid))
 end
 
 # Only the readers of a field decide whether it exists: the type of the stratification of the latent correction and the
@@ -317,8 +317,7 @@ build_presolve_fields(grid, ::AppliedFluxEnergetics, tracer_names) =
     merge(NamedTuple(name => CenterField(grid) for name in tracer_names), (ρu = XFaceField(grid), ρv = YFaceField(grid)))
 
 function stage_energy_budget_fields(grid, ::AppliedFluxEnergetics)
-    names = (:Bᵖ, :Pᵖ, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ, :stage_surface, :shortfall,
-             :combination, :ε)
+    names = (:Bᵖ, :Pᵖ, :given, :stage_b_θ, :stage_b_qᵛ, :stage_b_qˡ, :stage_b_qⁱ, :stage_surface, :shortfall, :ε)
     return NamedTuple(name => CenterField(grid) for name in names)
 end
 

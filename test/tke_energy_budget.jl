@@ -222,7 +222,7 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
                       budget_column(fields.ρqᶜˡ) .+ budget_column(fields.ρqʳ) .+ budget_column(fields.ρqʷⁱ),
                       budget_column(fields.ρqⁱ))
     after = ρφ(merge(Oceananigans.prognostic_fields(model), (; ρθ = model.formulation.potential_temperature_density)))
-    after[:, 1] .-= budget_column(cloud.stage_combination) # the solves' change, without what θˡⁱ receives after them
+    after[:, 1] .-= budget_column(cloud.after_solves_heating) # the solves' change, without what θˡⁱ receives after them
     before = ρφ(pre)
     Δhᵈ = -sum(Δzᶜ .* sum(Z .* (after .- before), dims=2))
     Δhᵈ_rounding = eps(eltype(Z)) * sum(Δzᶜ .* sum(abs.(Z .* after) .+ abs.(Z .* before), dims=2))
@@ -234,15 +234,14 @@ function stage_energy_budget(model, Δt; ρe = budget_column(model.tracers.ρe),
     converted = Δt * sum(ρ .* Δzᶜ .* (Pᵖ .+ Bᵖ .+ budget_column(budget.stage_surface)))
     dissipated = Δt * sum(ρ .* Δzᶜ .* budget_column(budget.ε))
     shortfall = sum(Δzᶜ .* budget_column(budget.shortfall)) # paid by the internal energy instead of the TKE
-    combination = sum(Δzᶜ .* budget_column(budget.combination)) # the kinetic energy the stage combination removed
     solved = Δt * sum(ρ .* Δzᶜ .* (Pᵖ .+ Bᵖ))
     given_rate = sum(ρ .* Δzᶜ .* budget_column(budget.given))
     stage_state_rate = sum(ρ .* Δzᶜ .* budget_column(budget.stage_surface))
     shear = Δt * sum(ρ .* Δzᶜ .* Pᵖ)
     buoyancy = Δt * sum(ρ .* Δzᶜ .* Bᵖ)
 
-    return (; ΔKE, Δhᵈ, Δhᵈ_rounding, Δρe, given_explicitly, converted, dissipated, shortfall, combination, solved,
-            given_rate, stage_state_rate, shear, buoyancy)
+    return (; ΔKE, Δhᵈ, Δhᵈ_rounding, Δρe, given_explicitly, converted, dissipated, shortfall, solved, given_rate,
+            stage_state_rate, shear, buoyancy)
 end
 
 @testset "TKE energy budget across the implicit solves (rain = $rain, surface fluxes = $surface_fluxes, $path)" for
@@ -256,7 +255,7 @@ end
         scale = abs(b.ΔKE) + abs(b.Δhᵈ) + abs(b.dissipated)
         @test -b.ΔKE ≈ b.shear rtol=1e-8 atol=1e-12 * scale
         @test -b.Δhᵈ ≈ b.buoyancy rtol=(rain ? 1e-5 : 1e-7) atol=1e-11 * scale
-        @test b.Δρe + b.given_explicitly ≈ b.converted - b.dissipated + b.shortfall + b.combination rtol=1e-9 atol=1e-11 * scale
+        @test b.Δρe + b.given_explicitly ≈ b.converted - b.dissipated + b.shortfall rtol=1e-9 atol=1e-11 * scale
     end
 end
 
@@ -301,17 +300,17 @@ StageRecorder(record) = StageRecorder(Oceananigans.UpdateStateCallsite(), record
             sscale = abs(s.ΔKE) + abs(s.Δhᵈ) + abs(s.dissipated)
             @test -s.ΔKE ≈ s.shear rtol=1e-8 atol=1e-12 * sscale
             @test -s.Δhᵈ ≈ s.buoyancy rtol=1e-7 atol=max(1e-11 * sscale, s.Δhᵈ_rounding)
-            @test s.Δρe + s.given_explicitly ≈ s.converted - s.dissipated + s.shortfall + s.combination rtol=1e-9 atol=1e-11 * sscale
-            @test s.combination ≈ D[m] rtol=1e-10 atol=1e-14 * scale
+            @test s.Δρe + s.given_explicitly ≈ s.converted - s.dissipated + s.shortfall rtol=1e-9 atol=1e-11 * sscale
         end
         @test D[3] > 0
 
         shear = sum(w[m] * stages[m].shear for m in 1:3)
         deficit = sum(w[m] * D[m] for m in 1:3)
+        # The TKE receives the shear conversions of the solves. The combination of the stages takes the deficit too, which
+        # is an error of the time step and no source of TKE
         @test -ΔKE ≈ shear + deficit rtol=1e-8 atol=1e-12 * scale
-        received = sum(w[m] * (stages[m].converted - stages[m].dissipated + stages[m].shortfall + stages[m].combination) for m in 1:3)
+        received = sum(w[m] * (stages[m].converted - stages[m].dissipated + stages[m].shortfall) for m in 1:3)
         @test ΔTKE ≈ received rtol=1e-8 atol=1e-11 * scale
-        @test sum(w[m] * (stages[m].shear + stages[m].combination) for m in 1:3) ≈ -ΔKE rtol=1e-8 atol=1e-12 * scale
     end
 end
 
@@ -374,28 +373,25 @@ end
         roundoff_KE = 8ϵ * KE⁰
         Nz = size(model.grid, 3)
         roundoff_TKE = (7 * (s + 1) + Nz) * ϵ * (TKE⁰ + sum(abs(b.Δρe) + abs(b.solved) + abs(b.exchange) + abs(b.dissipated) +
-                                        abs(b.shortfall) + abs(b.combination) for b in stages))
+                                        abs(b.shortfall) for b in stages))
 
         for (i, b) in enumerate(stages)
             sscale = abs(b.ΔKE) + abs(b.Δhᵈ) + abs(b.dissipated)
             @test -b.ΔKE ≈ b.shear rtol=1e-8 atol=(tight ? 1e-12 * sscale : roundoff_KE)
             tight && @test -b.Δhᵈ ≈ b.buoyancy rtol=1e-7 atol=max(1e-11 * sscale, b.Δhᵈ_rounding)
-            @test b.Δρe ≈ b.solved + b.exchange - b.dissipated + b.shortfall + b.combination rtol=1e-9 atol=(tight ? 1e-11 * sscale : roundoff_TKE)
+            @test b.Δρe ≈ b.solved + b.exchange - b.dissipated + b.shortfall rtol=1e-9 atol=(tight ? 1e-11 * sscale : roundoff_TKE)
             recombined = Δt * sum(β[i, j] * (stages[j].stage_state_rate - stages[j].given_rate) for j in 1:i)
             @test b.exchange ≈ recombined rtol=(tight ? 1e-10 : 1e-4) atol=(tight ? 1e-13 * scale : roundoff_TKE)
-            surface_fluxes || @test b.combination ≈ D[i] rtol=(tight ? 1e-9 : 1e-3) atol=(tight ? 1e-14 * scale : roundoff_KE)
         end
-        @test stages[1].combination == 0
 
         received = sum(ω[i] * (stages[i].Δρe + Δt * sum(β[i, j] * stages[j].given_rate for j in 1:i)) for i in 1:s)
         @test ΔTKE ≈ received rtol=1e-8 atol=(tight ? 1e-11 * scale : roundoff_TKE)
         accounted = sum(ω[i] * (stages[i].solved + Δt * sum(β[i, j] * stages[j].stage_state_rate for j in 1:i) -
-                                stages[i].dissipated + stages[i].shortfall + stages[i].combination) for i in 1:s)
+                                stages[i].dissipated + stages[i].shortfall) for i in 1:s)
         @test ΔTKE ≈ accounted rtol=1e-8 atol=(tight ? 1e-11 * scale : roundoff_TKE)
 
         if !surface_fluxes
             @test -ΔKE ≈ sum(ω[i] * (stages[i].shear + D[i]) for i in 1:s) rtol=1e-8 atol=(tight ? 1e-12 * scale : roundoff_KE)
-            @test sum(ω[i] * (stages[i].shear + stages[i].combination) for i in 1:s) ≈ -ΔKE rtol=1e-8 atol=(tight ? 1e-12 * scale : roundoff_KE)
             coefficients === :SSPMIS43 && @test D[2] < 0
         end
     end
@@ -468,7 +464,7 @@ step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], �
     # The stages of `AcousticRungeKutta3` read nothing of each other
     stored = model.closure_fields.subgrid_cloud.stages
     earlier_stages = model.timestepper isa MultirateInfinitesimalStep ? s - 1 : 0
-    @test length(stored.exchange) == length(stored.momentum) == earlier_stages
+    @test length(stored.exchange) == earlier_stages
     Δzᶜ = diff(znodes(model.grid, Face()))
     density() = budget_column(Breeze.AtmosphereModels.total_density(model.dynamics))
     time_step!(model, Δt) # the first step's preparation runs `update_state!` once more
@@ -494,11 +490,41 @@ step_tableau(ts::AcousticRungeKutta3) = (; d = [ts.β₁, ts.β₂, ts.β₃], �
         @test diffusivities.ρqᵛ === model.closure_fields.Kᶜ && maximum(interior(model.closure_fields.Kᶜ)) > 0
         for (i, b) in enumerate(stages)
             sscale = abs(b.Δρe) + abs(b.solved) + abs(b.dissipated) + abs(b.exchange)
-            @test b.Δρe ≈ b.solved + b.exchange - b.dissipated + b.shortfall + b.combination rtol=1e-9 atol=1e-11 * sscale
+            @test b.Δρe ≈ b.solved + b.exchange - b.dissipated + b.shortfall rtol=1e-9 atol=1e-11 * sscale
             recombined = Δt * sum(β[i, j] * (stages[j].stage_state_rate - stages[j].given_rate) for j in 1:i)
             @test b.exchange ≈ recombined rtol=1e-8 atol=1e-13 * sscale
         end
     end
+end
+
+# Horizontal eddies without vertical shear in a closed box give the closure nothing, however fast they change: the TKE
+# only dissipates, into the internal energy. What a time stepper takes from the kinetic energy of the eddies grows with
+# the time step, and must not reach the TKE of any closure with a subgrid distribution
+@testset "Resolved motion is no source of TKE ($timestepper, $path, Δt = $Δt)" for
+        timestepper in (:SSPRungeKutta3, :MultirateInfinitesimalStep), path in (:shoc, :rational), Δt in (2, 8)
+
+    L = 8e3
+    grid = RectilinearGrid(default_arch, Float64; size = (8, 8, 8), halo = (5, 5, 5), x = (0, L), y = (0, L), z = (0, 800),
+                           topology = (Periodic, Periodic, Bounded))
+    dynamics = timestepper === :SSPRungeKutta3 ? AnelasticDynamics(ReferenceState(grid; potential_temperature = 300)) :
+               CompressibleDynamics(SplitExplicitTimeDiscretization(); reference_potential_temperature = 300)
+    closure = TKEBasedTurbulenceClosure(Float64; closure_paths[path]...)
+    model = AtmosphereModel(grid; dynamics, timestepper, closure, coriolis = FPlane(f = 1e-2))
+    density = timestepper === :SSPRungeKutta3 ? NamedTuple() : (; ρ = model.dynamics.reference_state.density)
+    k = 2π / L
+    set!(model; density..., θ = 300, ρe = 0.1, u = (x, y, z) -> 10 + 5 * sin(k * y), v = (x, y, z) -> 5 * sin(k * x))
+
+    total(ρφ) = sum(Array(interior(ρφ)))
+    ρθ = model.formulation.potential_temperature_density
+    ĉᵖΠ = Array(interior(model.closure_fields.subgrid_cloud.cloud.ĉᵖΠ))
+    internal_energy() = sum(ĉᵖΠ .* Array(interior(ρθ)))
+    E₀ = internal_energy()
+    K₀ = total(model.tracers.ρe)
+    foreach(_ -> time_step!(model, Δt), 1:(80 ÷ Δt))
+
+    dissipated = K₀ - total(model.tracers.ρe)
+    @test dissipated > 0
+    @test internal_energy() - E₀ ≈ dissipated rtol = 1e-2
 end
 
 @testset "Closure fields built without a number of stages store none" begin
@@ -537,7 +563,7 @@ stage_interval(ts, i) = (ts.α¹, ts.α², ts.α³)[i]
             cloud = model.closure_fields.subgrid_cloud.cloud
             ε = budget_column(model.closure_fields.subgrid_cloud.budget.ε)
             dissipative = stage_interval(model.timestepper, i) * Δt * sum(ρ .* Δzᶜ .* ε ./ budget_column(cloud.ĉᵖΠ))
-            push!(heatings, dissipative + sum(Δzᶜ .* budget_column(cloud.stage_combination)))
+            push!(heatings, dissipative + sum(Δzᶜ .* budget_column(cloud.after_solves_heating)))
             push!(integrals, ρθ_integral())
         end)
         time_step!(model, Δt; callbacks = [recorder])

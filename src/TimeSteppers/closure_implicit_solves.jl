@@ -2,16 +2,6 @@
 ##### The vertically implicit solves of a stage and the closure's hooks around them
 #####
 
-# The stage kernels store the state of the start of the step where they update it. A component that compares it with a
-# later state also interpolates it from the halos: the periodic images and the faces between ranks or regions.
-# `update_state!` filled those of the prognostic momentum.
-function store_step_start_momentum_halos!(Uⁿ, model)
-    AtmosphereModels.uses_earlier_stages(model.closure) || return nothing
-    copy_parent!(Uⁿ.ρu, model.momentum.ρu)
-    copy_parent!(Uⁿ.ρv, model.momentum.ρv)
-    return nothing
-end
-
 # Solve TKE first to update diffusivities, then tracers and momentum before thermodynamics.
 function implicit_solves_with_closure_hooks!(solve!, solved, after_tracer_solves!, model, Δt)
     closure = model.closure

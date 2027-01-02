@@ -316,7 +316,8 @@ end
 AtmosphereModels.solved_before_other_variables(closure::FlavorOfTKEClosure, name) =
     name === TKE_NAME && !isnothing(subgrid_distribution(closure))
 
-# The TKE receives what the solves of the momentum take from the resolved flow
+# With a subgrid distribution, SHOC's or another, the TKE receives what the solves of the momentum take from the resolved
+# flow. It does not receive what the combination of the stages takes, which depends on the time step
 function AtmosphereModels.validate_closure_dynamics(closure::FlavorOfTKEClosure, dynamics)
     isnothing(subgrid_distribution(closure)) && return nothing
     isempty(AtmosphereModels.prognostic_momentum_field_names(dynamics)) || return nothing
@@ -325,7 +326,7 @@ function AtmosphereModels.validate_closure_dynamics(closure::FlavorOfTKEClosure,
 end
 
 # A stage solves the TKE first, with the conversions of the state of its start, and then momentum and the scalars at the
-# diffusivities of the solved TKE. Its energy budget compares the momentum of the stages (`stored_stage_fields`).
+# diffusivities of the solved TKE. Its later stages recombine the conversions of its earlier ones (`stored_stage_fields`).
 AtmosphereModels.uses_earlier_stages(closure::VerticallyImplicitTKEClosure) = !isnothing(subgrid_distribution(closure))
 
 @inline function squared_increment(i, j, k, grid, ρu, ρu⁻)
@@ -395,38 +396,10 @@ end
 
 const AppliedFluxClosureFields = TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:AppliedFluxCloudFields}
 
-@inline function squared_combination_increment(i, j, k, grid, ρu, Gρu, ρu⁰, Δt)
-    @inbounds δ = ρu[i, j, k] + Δt * Gρu[i, j, k] - ρu⁰[i, j, k]
-    return δ * δ
-end
-
-# The momentum is per continuity density ρᵈ, the kinetic energy per volume ρ u² / 2 of the total density ρ
-@kernel function _stage_combination_kinetic_energy!(K, grid, ρu, ρv, Gρu, Gρv, ρu⁰, ρv⁰, ρ, ρᵈ, Δt, α)
-    i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        δ² = ℑxᶜᵃᵃ(i, j, k, grid, off_boundary_x_faces, squared_combination_increment, ρu, Gρu, ρu⁰, Δt) +
-             ℑyᵃᶜᵃ(i, j, k, grid, off_boundary_y_faces, squared_combination_increment, ρv, Gρv, ρv⁰, Δt)
-        K[i, j, k] = α * (1 - α) * δ² / (2 * ρᵈ[i, j, k]) * (ρ[i, j, k] / ρᵈ[i, j, k]) * !inactive_cell(i, j, k, grid)
-    end
-end
-
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
                                                             combination::ConvexCombination)
-    grid = model.grid
-    cloud = closure_fields.subgrid_cloud.cloud
-    ρu, ρv = model.momentum.ρu, model.momentum.ρv
-    α = combination.α
-    U⁰ = combination.step_start_state
-    Gⁿ = combination.tendencies
-
-    @apply_regionally fill!(cloud.stage_time_step, α * Δt)
-
-    # The momentum and U⁰ have the halos that `update_state!` filled, each at its own time
-    fill_halo_regions!((Gⁿ.ρu, Gⁿ.ρv))
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, cloud.stage_combination,
-                              grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv,
-                              total_density(model.dynamics), continuity_density(model.dynamics), Δt, α)
+    @apply_regionally fill!(closure_fields.subgrid_cloud.cloud.stage_time_step, combination.α * Δt)
     return nothing
 end
 
@@ -449,26 +422,6 @@ end
     @inbounds X[i, j, k] = weighted_sum(i, j, k, x, b)
 end
 
-@inline weighted_squared_differences(i, j, k, u, ::Tuple{}, ::Tuple{}) = zero(eltype(u))
-@inline function weighted_squared_differences(i, j, k, u, U::Tuple, w::Tuple)
-    @inbounds δ = u[i, j, k] - U[1][i, j, k]
-    return w[1] * δ * δ + weighted_squared_differences(i, j, k, u, Base.tail(U), Base.tail(w))
-end
-
-@inline pairwise_squared_differences(i, j, k, grid, ::Tuple{}, ::Tuple{}) = zero(grid)
-@inline pairwise_squared_differences(i, j, k, grid, U::Tuple, w::Tuple) =
-    w[1] * weighted_squared_differences(i, j, k, U[1], Base.tail(U), Base.tail(w)) +
-    pairwise_squared_differences(i, j, k, grid, Base.tail(U), Base.tail(w))
-
-@kernel function _stage_recombination_kinetic_energy!(K, grid, ρu, ρv, w, ρ, ρᵈ)
-    i, j, k = @index(Global, NTuple)
-    @inbounds begin
-        δ² = ℑxᶜᵃᵃ(i, j, k, grid, off_boundary_x_faces, pairwise_squared_differences, ρu, w) +
-             ℑyᵃᶜᵃ(i, j, k, grid, off_boundary_y_faces, pairwise_squared_differences, ρv, w)
-        K[i, j, k] = δ² / (2 * ρᵈ[i, j, k]) * (ρ[i, j, k] / ρᵈ[i, j, k]) * !inactive_cell(i, j, k, grid)
-    end
-end
-
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
                                                             recombination::StageRecombination)
@@ -487,24 +440,10 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::Appl
     @apply_regionally launch!(arch, grid, :xyz, _recombine_stage_exchange!, X, (stored.exchange[1:i-1]..., xᵢ),
                               recombination.tendency_weights)
 
-    # `update_state!` filled the halos of this state, and the time stepper stored those of Uⁿ
-    ρu, ρv = model.momentum.ρu, model.momentum.ρv
-    if i > 1
-        copy_parent!(stored.momentum[i-1].ρu, ρu)
-        copy_parent!(stored.momentum[i-1].ρv, ρv)
-    end
-
-    Uⁿ = recombination.step_start_state
-    ρus = (Uⁿ.ρu, ntuple(j -> stored.momentum[j].ρu, i - 1)...)
-    ρvs = (Uⁿ.ρv, ntuple(j -> stored.momentum[j].ρv, i - 1)...)
-    @apply_regionally launch!(arch, grid, :xyz, _stage_recombination_kinetic_energy!, cloud.stage_combination, grid, ρus, ρvs,
-                              recombination.state_weights, total_density(model.dynamics), continuity_density(model.dynamics))
-
     return nothing
 end
 
-# A stage that starts from Uⁿ recombines nothing: the recombined exchange is the stage's own, and the kinetic energy of
-# the recombination of states is zero
+# A stage that starts from Uⁿ recombines nothing: the recombined exchange is the stage's own
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
                                                             ::StepStartCombination)
@@ -514,7 +453,6 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::Appl
 
     @apply_regionally fill!(cloud.stage_time_step, Δt)
     @apply_regionally launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, X, cloud)
-    @apply_regionally fill!(cloud.stage_combination, 0)
     return nothing
 end
 
@@ -538,7 +476,7 @@ function AtmosphereModels.closure_before_implicit_solve!(closure_fields::Applied
                                                          closure::VerticallyImplicitTKEClosure, model, name, scratch)
     # Both momentum components are still unsolved here. Connected regions rotate them as a pair.
     if name === :ρu
-        # The boundary faces keep the values of the tendencies: `_correct_tke_to_solved_conversions!` leaves them out
+        # The boundary faces keep the values of the tendencies: `_store_unpaid_conversion_heating!` leaves them out
         grid = model.grid
         ρu, ρv = model.momentum.ρu, model.momentum.ρv
         ρu⁻, ρv⁻ = scratch.ρu, scratch.ρv
@@ -655,12 +593,11 @@ end
         budget.stage_b_qⁱ[i, j, k] = cloud.b_qⁱ[i, j, k]
         budget.stage_surface[i, j, k] = stage_state
         budget.shortfall[i, j, k] = shortfall
-        budget.combination[i, j, k] = cloud.stage_combination[i, j, k]
     end
     return nothing
 end
 
-@kernel function _correct_tke_to_solved_conversions!(ρe, cloud, budget, grid, closure, state, Kᶜ, Kᵘ, ρu, ρv, momentum⁻, Δt, X)
+@kernel function _store_unpaid_conversion_heating!(cloud, budget, grid, closure, state, Kᶜ, Kᵘ, ρu, ρv, momentum⁻, Δt, X)
     i, j, k = @index(Global, NTuple)
     u = XFaceVelocity(ρu, state.ρᵈ, grid)
     v = YFaceVelocity(ρv, state.ρᵈ, grid)
@@ -682,21 +619,18 @@ end
         # The TKE keeps what it took of the conversions of the start of the stage; the internal energy takes their
         # difference from the conversions of the solves, net - Bⁱ⁻ (which has replaced ωᴮ)
         unpaid = cloud.ωᴮ[i, j, k] - net
-        ρe⁺ = ρe[i, j, k] + cloud.stage_combination[i, j, k] * active
-        ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
-        shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # energy the TKE did not pay
-        ρe[i, j, k] = ρe⁺′
+        shortfall = Δt * ρᵢ * unpaid * active # energy the TKE did not pay
         store_stage_energy_budget!(budget, cloud, i, j, k, Pᵖ + Dᵘ, Bᵖ, given, stage_state, shortfall)
 
         # The shortfall is an energy per volume; the potential temperature density is per ρᵈ
-        # It waits in `stage_combination`, which is used up here: ρθ is read above and below by this kernel
-        cloud.stage_combination[i, j, k] = - shortfall * (state.ρᵈ[i, j, k] / ρᵢ) / cloud.ĉᵖΠ[i, j, k] * active
+        # It waits in `after_solves_heating`: ρθ is read above and below by this kernel
+        cloud.after_solves_heating[i, j, k] = - shortfall * (state.ρᵈ[i, j, k] / ρᵢ) / cloud.ĉᵖΠ[i, j, k]
     end
 end
 
 @kernel function _apply_after_solves_heating!(ρθ, cloud)
     i, j, k = @index(Global, NTuple)
-    @inbounds ρθ[i, j, k] += cloud.stage_combination[i, j, k]
+    @inbounds ρθ[i, j, k] += cloud.after_solves_heating[i, j, k]
 end
 
 # The vertical transport of the distributed water qʷ = qᵛ + qᶜˡ by a stratification that transports it itself, in
@@ -726,12 +660,11 @@ function AtmosphereModels.closure_after_implicit_solves!(closure_fields::Applied
     (; cloud, budget, stages) = closure_fields.subgrid_cloud
     state = applied_flux_state(model)
     ρu, ρv = model.momentum.ρu, model.momentum.ρv
-    ρe = model.tracers[TKE_NAME]
     momentum⁻ = (scratch.ρu, scratch.ρv)
 
     fill_halo_regions!((ρu, ρv), boundary_condition_args(model)...)
     @apply_regionally launch!(grid.architecture, grid, :xyz, _store_applied_stratification!, cloud, grid, state)
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, ρe, cloud, budget, grid,
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_unpaid_conversion_heating!, cloud, budget, grid,
                               closure, state, closure_fields.Kᶜ, closure_fields.Kᵘ, ρu, ρv, momentum⁻, Δt,
                               recombined_stage_exchange(stages))
     @apply_regionally launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, state.ρθ, cloud)

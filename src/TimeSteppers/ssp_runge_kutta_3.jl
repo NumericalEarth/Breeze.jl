@@ -156,8 +156,7 @@ and ``G`` is the current tendency. The sum is rounded by the time stepper's roun
 """
 function ssp_rk3_substep!(model, Δt, α, save_initial=Val(false))
     kernel_Δt = kernel_time_step(model.grid.architecture, model.grid, Δt)
-    combination = ConvexCombination(α, model.timestepper.U⁰, model.timestepper.Gⁿ)
-    closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, combination)
+    closure_before_stage_combination!(model.closure_fields, model.closure, model, kernel_Δt, ConvexCombination(α))
     @apply_regionally launch_ssp_rk3_substep!(model, kernel_Δt, α, save_initial)
     implicit_stage_solves!(model, α * Δt)
     return nothing
@@ -378,8 +377,6 @@ function OceananigansTimeSteppers.time_step!(model::AtmosphereModel{<:Any, <:Any
     #
     # First stage: u^(1) = u^(0) + Δt * G(u^(0))
     #
-
-    store_step_start_momentum_halos!(ts.U⁰, model) # the first stage's kernels store the rest of U⁰
 
     compute_flux_bc_tendencies!(model)
     compute_closure_tendencies!(model)

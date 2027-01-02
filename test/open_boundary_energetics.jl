@@ -68,27 +68,6 @@ end
     test_same_flow(step_uniform_flow!(model, 15, 7.5; time = 5e5), step_uniform_flow!(uniform_flow_box(timestepper), 15, 7.5))
 end
 
-# The stage kernels store the momentum of the start of the step on the faces that they update, which leaves out the last
-# face of an open direction and the halos of a periodic one. The energy budget of a stage interpolates from both
-@testset "The initial momentum on boundary faces with a normal flow ($timestepper, open = $open)" for
-        timestepper in (:SSPRungeKutta3, :MultirateInfinitesimalStep), open in (true, false)
-
-    model = uniform_flow_box(timestepper, open ? (5.0, 5.0) : nothing)
-    step_uniform_flow!(model, 5, 5)
-    step_start = timestepper === :SSPRungeKutta3 ? model.timestepper.U⁰ : model.timestepper.Uⁿ
-
-    for step in 1:2
-        ρu = Array(interior(model.momentum.ρu))
-        ρv = Array(interior(model.momentum.ρv))
-        fill!(parent(step_start.ρu), NaN)
-        fill!(parent(step_start.ρv), NaN)
-        time_step!(model, 2)
-        @test Array(interior(step_start.ρu)) == ρu
-        @test Array(interior(step_start.ρv)) == ρv
-        @test all(isfinite, Array(interior(model.tracers.ρe)))
-    end
-end
-
 @testset "Only the faces on a boundary of the domain are left out" begin
     left_out(topology) = [i for i in 1:7 if Breeze.TurbulenceClosures.on_boundary(topology, i, 6)]
     @test left_out(Bounded) == [1, 7]
