@@ -8,18 +8,20 @@
 # the vapor excess over `sink_limiting_timescale`:
 #
 #   * cloud and rain see the vapor excess that the stage starts from, divided by the
-#     psychrometric correction ξˡ. It is the vapor excess of the thermodynamic rate state with
-#     the vapor that the stage starts with above that state returned to it, with its latent heat
-#     (`ξˡ Δqᵛ`): where the stages of a step all start from the step start, the rate state of a
-#     later stage has already been brought toward saturation by an earlier one, and its vapor
-#     excess alone would add almost nothing to the cloud the stage starts from. Cloud also sees
-#     the subgrid condensation correlation Γ;
+#     psychrometric correction ξˡ. It is the vapor excess of the thermodynamic state of the stage
+#     start, diagnosed from the conserved variables of that start (`stage_start_vapor_excess`):
+#     where the stages of a step all start from the step start, the rate state of a later stage
+#     has already been brought toward saturation by an earlier one, and its vapor excess alone
+#     would add almost nothing to the cloud the stage starts from. Cloud also sees the subgrid
+#     condensation correlation Γ;
 #   * the external forcing Aˡ of the vapor excess (`external_vapor_excess_forcing`: adiabatic
 #     cooling and expansion) acts over the stage too. The update is the backward-Euler step of
-#     ∂ₜx = Aˡ - Σε x, so the excess x above includes Aˡ Δt. In steady ascent it then settles at
-#     Aˡ / Σε for any stage interval, and not at Aˡ (1 / Σε + Δt). Where the stages of a step all
-#     start from the step start, the state of a later stage already holds the forcing of the
-#     earlier one, and only the rest of the interval is added (`Δtᶠ`);
+#     ∂ₜx = Aˡ - Σε x, so the excess x above includes Aˡ Δtᶠ. In steady ascent it then settles at
+#     Aˡ / Σε for any stage interval, and not at Aˡ (1 / Σε + Δt). The excess of the stage start
+#     holds none of the forcing of the stage, so Δtᶠ is the whole stage interval
+#     (`stage_forcing_interval`). Without that state the excess is reconstructed from the rate
+#     state, which already holds the forcing since the stage start, and only the rest of the
+#     interval is added;
 #   * their relaxation coefficients are evaluated at that same state. Cloud can evaporate
 #     at most the stage remainder c̃, so its target is max(0, max(0, c̃) + (qᵛ - qᵛ⁺ˡ + Aˡ Δtᶠ + Γ) / ξˡ),
 #     which is non-negative where transport leaves a negative remainder too.
@@ -68,10 +70,15 @@ bound what the stage can evaporate of them where the ice-phase caps project that
 `Gᵛ` is the tendency of the vapor per unit mass accumulated so far (transport and every other
 tendency but the microphysics'): the vapor available to the stage is that of its start plus
 `Δt Gᵛ`, which bounds what condensation and activation remove over the stage.
-`Δtᶠ` is the signed time from the rate state to the stage end. It accounts for the external
-forcing already present in the rate state. It can be negative when MIS stage times decrease.
+`Δtᶠ` is the interval over which the external forcing is added (`stage_forcing_interval`): the
+whole stage where `start` is given, otherwise the signed time from the rate state to the stage
+end, which accounts for the forcing already present in the rate state and can be negative when
+MIS stage times decrease.
+`start` is what the thermodynamic state of the stage start gives (see
+`stage_start_vapor_excess`), or `nothing`, where the vapor offset `Δqᵛ` is taken to come from
+phase changes of liquid alone.
 """
-struct LiquidRelaxationStage{FT, B}
+struct LiquidRelaxationStage{FT, B, S}
     Δt :: FT
     qᶜˡ :: FT
     nᶜˡ :: FT
@@ -81,6 +88,7 @@ struct LiquidRelaxationStage{FT, B}
     qʷⁱ :: FT
     Gᵛ :: FT
     Δtᶠ :: FT
+    start :: S
 end
 
 # A stage that starts from the state the rates see, with no other vapor tendency and with rain
@@ -91,6 +99,39 @@ LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active) =
 # A stage with the vapor offset, rain and coating of a stage and no other vapor tendency
 LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ) =
     LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ, zero(Δt), Δt)
+
+# A stage whose vapor offset comes from phase changes of liquid alone
+LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ, Gᵛ, Δtᶠ) =
+    LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, active, Δqᵛ, qʳ, qʷⁱ, Gᵛ, Δtᶠ, nothing)
+
+# The vapor excess over liquid saturation that the stage starts from, given the vapor excess
+# `qᵛ - qᵛ⁺ˡ` of the rate state and its psychrometric correction `ξˡ`. With the thermodynamic
+# state of the stage start it is the rate state's plus the difference between the excesses of
+# the two states, `start.vapor_excess_offset`. Without it, the vapor that the stage starts with
+# above the rate state is returned to that state with its latent heat, which adds `ξˡ Δqᵛ`: exact
+# where phase changes of liquid alone separate the two states, but not for vapor that transport
+# moved between them, which carries no latent heat.
+@inline stage_start_vapor_excess(::Nothing, qᵛ, qᵛ⁺ˡ, ξˡ, Δqᵛ) = qᵛ - qᵛ⁺ˡ + ξˡ * Δqᵛ
+@inline stage_start_vapor_excess(start, qᵛ, qᵛ⁺ˡ, ξˡ, Δqᵛ) = qᵛ - qᵛ⁺ˡ + start.vapor_excess_offset
+
+# The interval over which the external forcing changes the vapor excess of the stage, given the
+# stage interval `Δt` and the time `elapsed` from the stage start to the rate state. The stage
+# start holds none of the forcing of the stage; the rate state holds it over `elapsed`.
+@inline stage_forcing_interval(::Nothing, Δt, elapsed) = Δt - elapsed
+@inline stage_forcing_interval(start, Δt, elapsed) = Δt
+
+# The temperature that the liquid exchange of the stage leaves (`limit_ice_vapor_rates`), given
+# `liquid_change`, the liquid that the stage gains measured from the rate state (the vapor offset
+# `Δqᵛ` taken as liquid it starts with less), `ℒˡ_cᵖ = ℒˡ / cᵖ`, and the external temperature
+# tendency `Ṫ` over the stage interval `Δt`. With the thermodynamic state of the stage start the
+# exchange heats that start, which holds none of the tendency of the stage; without it, the rate
+# state, the offset included, as before.
+@inline stage_end_temperature(::Nothing, T, liquid_change, Δqᵛ, ℒˡ_cᵖ, Ṫ, Δt) = T + liquid_change * ℒˡ_cᵖ
+@inline stage_end_temperature(start, T, liquid_change, Δqᵛ, ℒˡ_cᵖ, Ṫ, Δt) =
+    start.T + Ṫ * Δt + (liquid_change + Δqᵛ) * ℒˡ_cᵖ
+
+@inline stage_start(::Nothing) = nothing
+@inline stage_start(stage::LiquidRelaxationStage) = stage.start
 
 # A stage that is already evaluated (single-cell tests). The grid kernel passes one that reads
 # the tendencies where the relaxation needs them; see `GridLiquidRelaxationStage`.
@@ -169,17 +210,12 @@ so the relaxation keeps its bounds.
     ξˡ = liquid_psychrometric_correction(constants, ℒˡ, qᵛ⁺ˡ, Rᵛ, T)
 
     # The vapor excess that the stage starts from. The cloud below is what the stage start
-    # leaves, so the vapor and the heat must refer to that start too: the vapor that the stage
-    # starts with above the rate state is returned to the rate state with its latent heat, which
-    # raises the vapor excess by `ξˡ Δqᵛ`. It is exact where phase changes of liquid alone
-    # separate the two states. Vapor that transport moved between them is weighted likewise,
-    # and deposition by the latent heat of vaporization, for want of the heat the stage starts
-    # from; TODO: diagnose the thermodynamic state of the stage start instead.
+    # leaves, so the vapor and the heat must refer to that start too (`stage_start_vapor_excess`).
     #
-    # The external forcing Aˡ changes the excess over the stage. The rate state already holds its
-    # effect since the stage start where it is ahead of it, so only the rest of the interval is added.
+    # The external forcing Aˡ changes the excess over the stage interval `stage.Δtᶠ`
+    # (`stage_forcing_interval`).
     Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, ℒˡ, T, state.P, temperature_tendency, pressure_tendency, constants, p3.arithmetic)
-    vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ + stage.Δtᶠ * Aˡ
+    vapor_excess = stage_start_vapor_excess(stage.start, qᵛ, qᵛ⁺ˡ, ξˡ, stage.Δqᵛ) + stage.Δtᶠ * Aˡ
     # Tiny cloud in subsaturated air evaporates no slower than over `sink_limiting_timescale`
     subsaturated = @withmath p3.arithmetic (vapor_excess / max(qᵛ⁺ˡ, FT(parameters.floors.divisor))) <
                    -parameters.subsaturation_evaporation_threshold

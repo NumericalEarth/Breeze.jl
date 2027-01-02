@@ -6,7 +6,9 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
-using Breeze.AtmosphereModels: StageStart, implicit_relaxation, implicit_relaxation_rate,
+using Breeze.AtmosphereModels: StageStart, implicit_relaxation, implicit_relaxation_rate, stage_start_value,
+                               thermodynamic_stage_start, stage_start_thermodynamic_state,
+                               compute_microphysical_tendencies!,
                                shared_excess_relaxation_rates, stage_elapsed_time, stage_time_step
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, P3MicrophysicalState,
                                                        LiquidRelaxationStage, GridLiquidRelaxationStage,
@@ -14,8 +16,9 @@ using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperti
 using Breeze.Thermodynamics: ThermodynamicConstants, MoistureMassFractions, LiquidIcePotentialTemperatureState,
                              with_temperature, with_moisture, saturation_specific_humidity,
                              PlanarLiquidSurface, PlanarIceSurface, density, temperature, air_pressure
-using Oceananigans: CPU, RectilinearGrid, Flat, Bounded, TendencyCallsite
+using Oceananigans: CPU, RectilinearGrid, Flat, Bounded, TendencyCallsite, prognostic_fields
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
+using Oceananigans.TimeSteppers: update_state!
 using Enzyme: Enzyme, autodiff, Forward, Duplicated, Const
 using Test
 
@@ -287,16 +290,30 @@ end
     end
 end
 
+# The vapor excess over liquid saturation of a cloudy cell
+function cell_vapor_excess(T, qᵛ, qᶜˡ, constants)
+    𝒰 = cell_state(qᵛ, qᶜˡ, constants; T)
+    return qᵛ - saturation_specific_humidity(T, density(𝒰, constants), constants, PlanarLiquidSurface())
+end
+
+# What the kernel gives of the thermodynamic state of a stage start at (T⁰, qᵛ⁰, qᶜˡ⁰) for
+# rates evaluated at (T, qᵛ, qᶜˡ) (`p3_stage_start_state`)
+cell_stage_start(T⁰, qᵛ⁰, qᶜˡ⁰, T, qᵛ, qᶜˡ, constants) =
+    (; vapor_excess_offset = cell_vapor_excess(T⁰, qᵛ⁰, qᶜˡ⁰, constants) - cell_vapor_excess(T, qᵛ, qᶜˡ, constants), T = T⁰)
+
 # A cloudy cell cooled at the rate Ṫ, stepped by stages of the given fractions of Δt that each
-# start from the step start, over `total` seconds. Returns the vapor excess at the end.
-function steady_ascent_excess(p3, constants, Δt, fractions; Ṫ = -0.02, total = 240.0)
+# start from the step start, over `total` seconds. Returns the vapor excess at the end. With
+# `with_start`, each stage is given the thermodynamic state of its start, as on the grid.
+function steady_ascent_excess(p3, constants, Δt, fractions; Ṫ = -0.02, total = 240.0, with_start = false)
     T, qᵛ, qᶜˡ = 285.0, cell_saturation(3e-4, constants), 3e-4
     ℒˡ_cᵖ = PPP.vaporization_latent_heat(constants, T) / PPP.p3_dry_air_heat_capacity(constants, Float64)
     for _ in 1:round(Int, total / Δt)
         rate_T, rate_vapor, rate_cloud, elapsed = T, qᵛ, qᶜˡ, 0.0
         for fraction in fractions
             h = fraction * Δt
-            stage = LiquidRelaxationStage(h, qᶜˡ, 1e8, true, qᵛ - rate_vapor, Inf, Inf, 0.0, h - elapsed)
+            start = with_start ? cell_stage_start(T, qᵛ, qᶜˡ, rate_T, rate_vapor, rate_cloud, constants) : nothing
+            stage = LiquidRelaxationStage(h, qᶜˡ, 1e8, true, qᵛ - rate_vapor, Inf, Inf, 0.0,
+                                          PPP.stage_forcing_interval(start, h, elapsed), start)
             r = compute_p3_process_rates(p3, 1.0, cell_microphysics(rate_cloud, 1e8),
                                          cell_state(rate_vapor, rate_cloud, constants; T = rate_T), constants,
                                          nothing, rate_T, Ṫ, 0.0, nothing, stage)
@@ -316,10 +333,46 @@ end
     p3 = P3Microphysics(Float64)
     reference = steady_ascent_excess(p3, constants, 0.1, (1.0,))
     @test reference > 0
-    # Forward stages, and the stages of `AcousticRungeKutta3`, which restart from the step start
-    for fractions in ((1.0,), (1/3, 1/2, 1.0)), Δt in (2.0, 10.0, 30.0)
-        @test steady_ascent_excess(p3, constants, Δt, fractions) ≈ reference rtol=0.15
+    # Forward stages, and the stages of `AcousticRungeKutta3`, which restart from the step start,
+    # with the vapor excess reconstructed from the rate state or diagnosed from the stage start
+    for with_start in (false, true), fractions in ((1.0,), (1/3, 1/2, 1.0)), Δt in (2.0, 10.0, 30.0)
+        @test steady_ascent_excess(p3, constants, Δt, fractions; with_start) ≈ reference rtol=0.15
     end
+end
+
+@testset "A stage that starts before the rate state adds the forcing over the whole stage" begin
+    # Stage 2 of `AcousticRungeKutta3` over 3 s, 2 s of which have elapsed at the rate state, in
+    # ascent at about 5 m/s. It condenses as a stage of the same length that starts from the current
+    # state. Adding the forcing over the remaining 1 s alone would leave the subsaturated start
+    # evaporating.
+    constants = ThermodynamicConstants(Float64)
+    p3 = P3Microphysics(Float64)
+    Ṫ, h, elapsed, qᶜˡ, T⁰ = -0.05, 3.0, 2.0, 3e-4, 285.0
+    condensation(T, qᵛ, stage) = compute_p3_process_rates(p3, 1.0, cell_microphysics(qᶜˡ, 1e8),
+                                                          cell_state(qᵛ, qᶜˡ, constants; T), constants,
+                                                          nothing, T, Ṫ, 0.0, nothing, stage).condensation
+    for start_excess in (-5e-5, 0.0, 5e-5)
+        qᵛ = cell_saturation(qᶜˡ, constants; T = T⁰) + start_excess
+        reference = condensation(T⁰, qᵛ, LiquidRelaxationStage(h, qᶜˡ, 1e8, true, 0.0, Inf, Inf, 0.0, h))
+        T = T⁰ + Ṫ * elapsed
+        start = cell_stage_start(T⁰, qᵛ, qᶜˡ, T, qᵛ, qᶜˡ, constants)
+        stage = LiquidRelaxationStage(h, qᶜˡ, 1e8, true, 0.0, Inf, Inf, 0.0,
+                                      PPP.stage_forcing_interval(start, h, elapsed), start)
+        @test reference > 0
+        @test condensation(T, qᵛ, stage) ≈ reference rtol=0.05
+    end
+end
+
+@testset "Ice deposition of a stage with its start sees the temperature tendency over the stage" begin
+    constants = ThermodynamicConstants(Float64)
+    p3 = P3Microphysics(Float64)
+    T⁰, Ṫ, h, P = 260.0, -0.05, 3.0, 9e4
+    qᵛ = 1.05 * PPP.p3_adjustment_ice_saturation_specific_humidity(T⁰, P, 2e-3, constants, 273.15, PPP.IEEEArithmetic())
+    deposition(T, Ṫ) = PPP.implicit_ice_deposition(p3.process_rates, 0.0, 1e-2, qᵛ, 0.0, T⁰, P, qᵛ, constants,
+                                                   273.15, h, PPP.IEEEArithmetic(),
+                                                   (; vapor_excess_offset = 0.0, T), 0.0, Ṫ)
+    @test deposition(T⁰, Ṫ) ≈ deposition(T⁰ + Ṫ * h, 0.0)
+    @test deposition(T⁰, Ṫ) > deposition(T⁰, 0.0) > 0
 end
 
 @testset "Time elapsed since the stage start" begin
@@ -533,4 +586,63 @@ end
         @test Δt * implicit < gap
     end
     @test rates(LiquidRelaxationStage(FT(60), zero(FT), zero(FT), false)).nucleation_number == explicit
+end
+
+# A closed cell under `AcousticRungeKutta3` whose stage 2 starts from `U⁰` with the vapor excess
+# `start_excess` over liquid saturation, while transport has since removed `transported` of vapor
+# and cooled the cell by `cooled` in θ: the current state has less vapor and less ρθ at the same dry
+# density. Returns the model at stage 2 and the temperature of `U⁰`.
+function transported_vapor_cell(start_excess, transported; cooled = 0.0)
+    grid = RectilinearGrid(CPU(), Float64; size=1, z=(0, 500), topology=(Flat, Flat, Bounded))
+    microphysics = P3Microphysics(Float64; precipitation_boundary_condition=ImpenetrableBoundaryCondition())
+    dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization())
+    model = AtmosphereModel(grid; dynamics, microphysics, timestepper=:AcousticRungeKutta3)
+    constants = model.thermodynamic_constants
+    T = 285.0
+    qᵛ = saturation_specific_humidity(T, 1.0, constants, PlanarLiquidSurface()) + start_excess
+    set!(model; T, ρ=1.0, qᵛ, qᶜˡ=3e-4)
+    start_temperature = model.temperature[1, 1, 1]
+    foreach((u⁰, u) -> parent(u⁰) .= parent(u), model.timestepper.U⁰, prognostic_fields(model))
+    model.moisture_density[1, 1, 1] -= transported * model.dynamics.total_density[1, 1, 1]
+    prognostic_fields(model).ρθ[1, 1, 1] -= cooled * model.dynamics.dry_density[1, 1, 1]
+    update_state!(model)
+    clock = model.clock
+    clock.last_Δt = 6.0
+    clock.last_stage_Δt = Inf
+    clock.stage = 2
+    return model, start_temperature
+end
+
+function transported_vapor_condensation(start_excess, transported; cooled = 0.0)
+    model, _ = transported_vapor_cell(start_excess, transported; cooled)
+    G = model.timestepper.Gⁿ
+    foreach(g -> fill!(parent(g), 0), G)
+    compute_microphysical_tendencies!(model.microphysics, model)
+    return G.ρqᶜˡ[1, 1, 1]
+end
+
+@testset "The thermodynamic state of the stage start is diagnosed from that start" begin
+    model, start_temperature = transported_vapor_cell(-5e-5, 1e-4; cooled = 0.1)
+    stage = StageStart(model, fields -> PPP.p3_tendency_fields(fields, model.microphysics))
+    value(name) = stage_start_value(1, 1, 1, stage, Val(name))
+    𝒰⁰ = stage_start_thermodynamic_state(1, 1, 1, model.grid, model.formulation, model.dynamics,
+                                         thermodynamic_stage_start(model), value(:ρqᵛ),
+                                         value(:ρqᶜˡ) + value(:ρqʳ) + value(:ρqʷⁱ), value(:ρqⁱ))
+    @test temperature(𝒰⁰, model.thermodynamic_constants) ≈ start_temperature rtol=1e-10
+    @test model.temperature[1, 1, 1] != start_temperature
+end
+
+@testset "Vapor and heat that transport moved since the stage start do not change its condensation" begin
+    # Stage 2 starts 0.05 g/kg below or above saturation. Since then, transport has removed 0.1 g/kg of
+    # vapor, which carries no latent heat, or cooled the cell by 0.1 K in θ, or both. The condensation
+    # follows the excess of the stage start alone: weighting the transported vapor by the latent-heating
+    # factor ξˡ, or reading the temperature of the current state, would turn the subsaturated start into a
+    # supersaturated one and condense.
+    for start_excess in (-5e-5, 5e-5)
+        untransported = transported_vapor_condensation(start_excess, 0.0)
+        @test sign(untransported) == sign(start_excess)
+        for (transported, cooled) in ((1e-4, 0.0), (-1e-4, 0.0), (0.0, 0.1), (1e-4, 0.1))
+            @test transported_vapor_condensation(start_excess, transported; cooled) ≈ untransported rtol=0.02
+        end
+    end
 end
