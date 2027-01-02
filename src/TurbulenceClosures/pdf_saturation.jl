@@ -41,9 +41,11 @@ end
     ℒˡ = liquid_latent_heat(T, constants)
     ℒⁱ = ice_latent_heat(T, constants)
     ℒ = λ * ℒˡ + (1 - λ) * ℒⁱ
+
     surface = saturation_surface(equilibrium, T)
     ∂ln_pᵛ⁺∂T = ∂ln_pᵛ⁺_∂T(T, constants, surface)
     ∂ln_pᵛ⁺∂λ = ifelse(∂λ∂T == 0, zero(T), ∂ln_pᵛ⁺_∂λ(T, constants, surface))
+
     return ℒ, ∂ln_pᵛ⁺∂T + ∂λ∂T * ∂ln_pᵛ⁺∂λ
 end
 
@@ -66,8 +68,9 @@ end
     ρ = p / (Rᵐ * Tˡ)
     qᵛ⁺ = saturation_specific_humidity(Tˡ, ρ, constants, surface)
 
-    ℒ, log_slope = condensate_latent_heat_and_log_slope(equilibrium, constants, Tˡ)
+    ℒ, dln_pᵛ⁺_dT = condensate_latent_heat_and_log_slope(equilibrium, constants, Tˡ)
     cᵖᵐ = mixture_heat_capacity(q, constants)
-    β = (ℒ / cᵖᵐ) * log_slope
+    β = (ℒ / cᵖᵐ) * dln_pᵛ⁺_dT
+
     return qᵛ⁺, β, cᵖᵐ / ℒ, liquid_water_temperature_slope(thermodynamics, qᵗ, p)
 end

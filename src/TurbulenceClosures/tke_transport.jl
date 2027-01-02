@@ -28,7 +28,8 @@ compute_tke_transport_velocity!(fields, transport, closure, model) = nothing
 # The velocity wᵉ of the subgrid cloud, or `nothing`
 @inline tke_transport_velocity(::Nothing) = nothing
 @inline tke_transport_velocity(fields::SubgridCloudFields) = cloud_tke_transport_velocity(fields.cloud)
-@inline cloud_tke_transport_velocity(cloud::NamedTuple{names}) where names = cloud_tke_transport_velocity(Val(:wᵉ ∈ names), cloud)
+@inline cloud_tke_transport_velocity(cloud::NamedTuple{names}) where names =
+    cloud_tke_transport_velocity(Val(:wᵉ ∈ names), cloud)
 @inline cloud_tke_transport_velocity(::Val{true}, cloud) = cloud.wᵉ
 @inline cloud_tke_transport_velocity(::Val{false}, cloud) = nothing
 
@@ -45,16 +46,16 @@ compute_tke_transport_velocity!(fields, transport, closure, model) = nothing
 
 const VerticallyImplicitTKEClosure = FlavorOfTKEClosure{<:VerticallyImplicitTimeDiscretization}
 
-@inline AtmosphereModels.closure_implicit_upper_diagonal(i, j, k, grid, ::VerticallyImplicitTKEClosure, closure_fields::TKEClosureFields,
-                                                         id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
+@inline AtmosphereModels.closure_implicit_upper_diagonal(i, j, k, grid, ::VerticallyImplicitTKEClosure,
+                                                         closure_fields::TKEClosureFields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
     upwind_transport_upper_diagonal(i, j, k, grid, transport_velocity(closure_fields, id), Δt, ℓx, ℓy, ℓz, ρ)
 
-@inline AtmosphereModels.closure_implicit_lower_diagonal(i, j, k′, grid, ::VerticallyImplicitTKEClosure, closure_fields::TKEClosureFields,
-                                                         id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
+@inline AtmosphereModels.closure_implicit_lower_diagonal(i, j, k′, grid, ::VerticallyImplicitTKEClosure,
+                                                         closure_fields::TKEClosureFields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
     upwind_transport_lower_diagonal(i, j, k′, grid, transport_velocity(closure_fields, id), Δt, ℓx, ℓy, ℓz, ρ)
 
-@inline AtmosphereModels.closure_implicit_linear_coefficient(i, j, k, grid, ::VerticallyImplicitTKEClosure, closure_fields::TKEClosureFields,
-                                                             id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
+@inline AtmosphereModels.closure_implicit_linear_coefficient(i, j, k, grid, ::VerticallyImplicitTKEClosure,
+                                                             closure_fields::TKEClosureFields, id, ℓx, ℓy, ℓz, Δt, clock, fields, ρ) =
     upwind_transport_linear_coefficient(i, j, k, grid, transport_velocity(closure_fields, id), ℓx, ℓy, ℓz, ρ)
 
 @inline upwind_transport_upper_diagonal(i, j, k, grid, ::Nothing, Δt, ℓx, ℓy, ℓz, ρ) = zero(grid)
@@ -96,6 +97,7 @@ end
     ρᶜ = densityᶜᶜᶜ(i, j, k, grid, ρ)
     Φ̂⁺ = Az⁺ * ρᶠ⁺ * (max(w⁺, zero(w⁺)) / ρᶜ + min(w⁺, zero(w⁺)) / densityᶜᶜᶜ(i, j, k+1, grid, ρ))
     Φ̂⁻ = Az⁻ * ρᶠ⁻ * (max(w⁻, zero(w⁻)) / densityᶜᶜᶜ(i, j, k-1, grid, ρ) + min(w⁻, zero(w⁻)) / ρᶜ)
+
     return - (Φ̂⁺ - Φ̂⁻) / volume(i, j, k, grid, ℓx, ℓy, Center())
 end
 

@@ -52,8 +52,9 @@ function TurbulenceClosures.show_stability_function_lines(io::IO, damping::Colum
 end
 
 @inline function shoc_dissipation_coefficient(damping::ColumnStabilityDamping)
-    dissipation_ratio = damping.ℂᴰ₁ * damping.ℂᴰ₁ * damping.ℂᴰ₁ / ((damping.ℂᴰ₂ * damping.ℂᴰ₂) * (damping.ℂᴰ₂ * damping.ℂᴰ₂))
-    return dissipation_ratio / damping.ℂᴰ₅ * damping.ℂᴰ₃ + dissipation_ratio / damping.ℂᴰ₅ * damping.ℂᴰ₄
+    (; ℂᴰ₁, ℂᴰ₂, ℂᴰ₃, ℂᴰ₄, ℂᴰ₅) = damping
+    r = ℂᴰ₁ * ℂᴰ₁ * ℂᴰ₁ / ((ℂᴰ₂ * ℂᴰ₂) * (ℂᴰ₂ * ℂᴰ₂))
+    return r / ℂᴰ₅ * ℂᴰ₃ + r / ℂᴰ₅ * ℂᴰ₄
 end
 
 const ColumnStabilityDampingClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:ColumnStabilityDamping}
@@ -67,12 +68,13 @@ const ColumnStabilityDampingClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:
     shoc_dissipation_coefficient(closure.stability_functions)
 
 @inline function isotropy_ratio(damping::ColumnStabilityDamping, λ, ℓ, u, N²)
-    s₀ = 2 / shoc_dissipation_coefficient(damping)
+    s₀ = 2 / shoc_dissipation_coefficient(damping) # without damping
     τ₀ = s₀ * ℓ / u
     αᴺ = N² * τ₀ * τ₀
     α̃ᴺ = sqrt(αᴺ * αᴺ + 1)
     λ⁻ = damping.ℂᶜ * damping.ℂᶜ / 4
     s = s₀ / (1 + (λ * (α̃ᴺ + αᴺ) + λ⁻ * (α̃ᴺ - αᴺ)) / 2)
+
     τᵈ = s * ℓ / u
     x = τᵈ / damping.maximum_time_scale
     return s / sqrt(1 + x * x)
@@ -93,7 +95,8 @@ end
     return damping.ℂᵘ * s, damping.ℂᶜ * s, damping.ℂᶜ * s
 end
 
-@inline TurbulenceClosures.return_to_isotropy_time_scaleᶜᶜᶠ(i, j, k, grid, ::ColumnStabilityDamping, closure, closure_fields, ℓ, u) =
+@inline TurbulenceClosures.return_to_isotropy_time_scaleᶜᶜᶠ(i, j, k, grid, ::ColumnStabilityDamping, closure,
+                                                            closure_fields, ℓ, u) =
     isotropy_ratioᶜᶜᶠ(i, j, k, grid, closure, closure_fields, ℓ, u) * ℓ / u
 
 # What the shear gives and the TKE does not keep, 1 - ℂᴾ, heats the air
@@ -108,7 +111,8 @@ TurbulenceClosures.tke_diffusivity_field(grid, ::ColumnStabilityDamping, Kᶜ, b
 # With equal coefficients the diffusivity of momentum is that of the scalars, for a single closure whose Kᵘ takes no
 # boundary conditions of its own
 TurbulenceClosures.momentum_diffusivity_field(grid, closure::ColumnStabilityDampingClosure, Kᶜ, bcs) =
-    closure.stability_functions.ℂᵘ == closure.stability_functions.ℂᶜ && bcs.Kᵘ === bcs.Kᶜ ? Kᶜ : ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
+    closure.stability_functions.ℂᵘ == closure.stability_functions.ℂᶜ && bcs.Kᵘ === bcs.Kᶜ ?
+        Kᶜ : ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
 
 #####
 ##### The stability damping of the column
@@ -130,9 +134,9 @@ end
     x² = x * x
     R² = sqrt(1 + x² * x²)
     R = sqrt(R²)
-    smaller = 1 / (2 * R * (R + abs(x)) * (R² + x²)) # the weight of the bound the line is farther from, in (0, 1/2]
+    w = 1 / (2 * R * (R + abs(x)) * (R² + x²)) # the weight of the bound that the line is farther from, in (0, 1/2]
     rising = x > 0
-    return damping.ℂᵝ₁ * ifelse(rising, smaller, 1 - smaller) + damping.ℂᵝ₂ * ifelse(rising, 1 - smaller, smaller)
+    return damping.ℂᵝ₁ * ifelse(rising, w, 1 - w) + damping.ℂᵝ₂ * ifelse(rising, 1 - w, w)
 end
 
 @kernel function _compute_column_stability_damping!(λ, grid, closure, N², pressure, g)
@@ -151,6 +155,7 @@ end
 function TurbulenceClosures.compute_column_stability!(::ColumnStabilityDamping, λ, grid, closure, N², model; parameters = :xyz)
     pressure = dynamics_pressure(model.dynamics)
     g = model.thermodynamic_constants.gravitational_acceleration
-    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_column_stability_damping!, λ, grid, closure, N², pressure, g)
+    launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_column_stability_damping!, λ, grid,
+            closure, N², pressure, g)
     return nothing
 end

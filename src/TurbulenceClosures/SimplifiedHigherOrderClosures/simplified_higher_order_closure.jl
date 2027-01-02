@@ -40,7 +40,7 @@ function SimplifiedHigherOrderClosure(time_discretization = VerticallyImplicitTi
                                       FT = Oceananigans.defaults.FloatType;
                                       mixing_length = BlendedMixingLength(FT),
                                       stability_functions = ColumnStabilityDamping(FT),
-                                      static_stability = SaturationWeightedStaticStability(CondensateFluxFraction(stratification = MeanLiquidStratification())),
+                                      static_stability = SaturationWeightedStaticStability(CondensateFluxFraction()),
                                       subgrid_distribution = shoc_distribution(FT),
                                       kw...)
 

@@ -152,8 +152,8 @@ and the buoyancy penetration depth
 how far an eddy with kinetic energy ``e`` penetrates air of buoyancy frequency ``N`` before its kinetic
 energy is spent against buoyancy — infinite where ``N² ≤ 0``. Each formulation carries a wall coefficient
 ``ℂˢ``; the gradient-limited form also carries an independent interior slope ``ℂⁱ``.
-The penetration depth carries no coefficient, except ``ℂˡᵇ`` in the gradient-limited form. The standalone default ``ℂˢ = 1.316`` is the reciprocal of
-Deardorff's coefficient ``0.76`` of the stratification length ([Deardorff 1980](@cite Deardorff1980)),
+The penetration depth carries no coefficient, except ``ℂˡᵇ`` in the gradient-limited form.
+The standalone default ``ℂˢ = 1.316`` is the reciprocal of Deardorff's coefficient ``0.76`` of the stratification length ([Deardorff 1980](@cite Deardorff1980)),
 which the equivalent normalization ``ℓ = \\min(z, 0.76 \\sqrt{e} / N)`` carries on ``ℓᵇ`` instead; see
 [`absorb_stratification_coefficient`](@ref). In a neutral surface layer every formulation gives
 ``ℓ = ℂˢ z`` and in uniformly stratified air every formulation gives ``ℓ = ℓᵇ`` (with ``ℂˡᵇ = 1``); they differ in what
@@ -310,7 +310,8 @@ The square root of ``e`` is floored at `minimum_tke` wherever it enters a diffus
 scale, and negative ``e`` — which advection can produce — is damped on
 `negative_tke_damping_time_scale` rather than clipped. The Richardson number of
 [`RationalStabilityFunction`](@ref) is ``Ri = N² / (S² + S²ᵐⁱⁿ)``, with ``S²ᵐⁱⁿ`` the
-`minimum_shear_squared` of the `shear` component ([`GridMeanShear`](@ref)), so that it is finite and continuous where the shear vanishes.
+`minimum_shear_squared` of the `shear` component ([`GridMeanShear`](@ref)), so that it is finite and
+continuous where the shear vanishes.
 """
 struct TKEBasedTurbulenceClosure{TD, ML, SF, SS, FT, SH, SD, SI} <: AbstractScalarDiffusivity{TD, VerticalFormulation, 2}
     mixing_length :: ML                   # the primary mixing length ℓ
@@ -516,8 +517,8 @@ end
 $(TYPEDEF)
 
 Precomputed fields for [`TKEBasedTurbulenceClosure`](@ref): the three diffusivities, the static
-stability ``N²``, the mixing length ``ℓ``, the implicit linear coefficient and, with a subgrid distribution, its fields. Unlike CATKE's, the
-mixing length is stored, because its nonlocal formulations are computed column by column rather than
+stability ``N²``, the mixing length ``ℓ``, the implicit linear coefficient and, with a subgrid distribution,
+its fields. Unlike CATKE's, the mixing length is stored, because its nonlocal formulations are computed column by column rather than
 pointwise; `closure_fields.ℓᵐ` is the diagnostic of ``ℓ`` from the model state.
 """
 struct TKEClosureFields{K, N, L, KC, LC, SG, CS, C, S, E}
@@ -597,21 +598,22 @@ function AtmosphereModels.build_atmosphere_closure_fields(grid, clock, tracer_na
     ℓˢ, ℓˢᶜ = length_envelope_fields(grid, closure_mixing_length(closure))
     Lᵉ = CenterField(grid)
 
-    tracer_diffusivities = NamedTuple(name => name === TKE_NAME ? Kᵉ : tracer_diffusivity_field(stratification, closure, name, Kᶜ)
-                                      for name in tracer_names)
+    diffusivity_field(name) = name === TKE_NAME ? Kᵉ : tracer_diffusivity_field(stratification, closure, name, Kᶜ)
+    tracer_diffusivities = NamedTuple(name => diffusivity_field(name) for name in tracer_names)
     implicit_linear_coefficients = NamedTuple(name => name === TKE_NAME ? Lᵉ : ZeroField() for name in tracer_names)
-    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure), tracer_names,
-                                               microphysics, AtmosphereModels.uses_earlier_stages(closure) ? stages : 0)
+    stored_stages = AtmosphereModels.uses_earlier_stages(closure) ? stages : 0
+    subgrid_cloud = build_subgrid_cloud_fields(grid, subgrid_distribution(closure), closure_static_stability(closure),
+                                               tracer_names, microphysics, stored_stages)
 
     column_stability = column_stability_field(grid, closure_stability_functions(closure))
 
-    return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², N²ℓ, S², ℓ, ℓˢ, ℓˢᶜ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients, subgrid_cloud,
-                            column_stability)
+    return TKEClosureFields(Kᵘ, Kᶜ, Kᵉ, N², N²ℓ, S², ℓ, ℓˢ, ℓˢᶜ, Lᵉ, tracer_diffusivities, implicit_linear_coefficients,
+                            subgrid_cloud, column_stability)
 end
 
 # Every closure stores these, unless a component whose closure does not read one says so with a method: the diffusivity
-# of the TKE or of momentum and the stability of the mixing length then share the field that equals them, and the others are
-# not stored
+# of the TKE or of momentum and the stability of the mixing length then share the field that equals them,
+# and the others are not stored
 momentum_diffusivity_field(grid, closure, Kᶜ, bcs) = ZFaceField(grid, boundary_conditions=bcs.Kᵘ)
 tke_diffusivity_field(grid, stability_functions, Kᶜ, bcs) = ZFaceField(grid, boundary_conditions=bcs.Kᵉ)
 length_stability_field(grid, mixing_length, stratification, N²) = ZFaceField(grid)
@@ -707,7 +709,8 @@ const ConstantStabilityClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:Const
 @inline tracer_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᶜ
 @inline tke_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᵉ
 @inline dissipation_stability_functionᶜᶜᶜ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᴰ
-@inline dissipation_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ConstantStabilityClosure, args...) = closure.stability_functions.ℂᴰ
+@inline dissipation_stability_functionᶜᶜᶠ(i, j, k, grid, closure::ConstantStabilityClosure, args...) =
+    closure.stability_functions.ℂᴰ
 
 #####
 ##### Computing the mixing length, column by column, into `closure_fields.ℓᵐ`
@@ -717,7 +720,8 @@ const ConstantStabilityClosure = TKEBasedTurbulenceClosure{<:Any, <:Any, <:Const
 @inline face_valueᶜᶜᶠ(i, j, k, grid, field) = @inbounds field[i, j, k]
 
 @inline inverse_buoyancy_lengthᶜᶜᶠ(i, j, k, grid, closure, e, N²) =
-    inverse_buoyancy_length(closure.mixing_length, ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e), @inbounds(N²[i, j, k]))
+    inverse_buoyancy_length(closure.mixing_length, ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e),
+                            @inbounds(N²[i, j, k]))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -885,7 +889,8 @@ column_kernel_parameters(::KernelParameters{S, O}) where {S, O} = KernelParamete
 
 # The columns of `parameters` and all their Nz + 1 faces
 face_kernel_parameters(grid, ::Symbol) = KernelParameters((size(grid, 1), size(grid, 2), size(grid, 3) + 1), (0, 0, 0))
-face_kernel_parameters(grid, ::KernelParameters{S, O}) where {S, O} = KernelParameters((S[1], S[2], size(grid, 3) + 1), (O[1], O[2], 0))
+face_kernel_parameters(grid, ::KernelParameters{S, O}) where {S, O} =
+    KernelParameters((S[1], S[2], size(grid, 3) + 1), (O[1], O[2], 0))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
@@ -932,9 +937,11 @@ end
 
 compute_shear_squared!(::Nothing, args...) = nothing
 compute_shear_squared!(S², grid, closure, velocities, e, closure_fields, parameters) =
-    launch!(grid.architecture, grid, parameters, _compute_tke_shear_squared!, S², grid, closure, velocities, e, closure_fields)
+    launch!(grid.architecture, grid, parameters, _compute_tke_shear_squared!, S², grid, closure, velocities, e,
+            closure_fields)
 
-# The static stability at the faces, diagnosed once per stage and read by everything downstream, and that of the mixing length, which is the same until a subgrid distribution gives its own
+# The static stability at the faces, diagnosed once per stage and read by everything downstream, and that of the mixing
+# length, which is the same until a subgrid distribution gives its own
 @kernel function _compute_tke_static_stability!(N², N²ℓ, grid, closure, tracers, buoyancy, closure_fields)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
@@ -1076,7 +1083,8 @@ function launch_compute_tke_closure_fields!(closure_fields, closure, model, para
     store_cell_saturation_thermodynamics!(closure_fields.subgrid_cloud, model, parameters)
     compute_stability_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
 
-    diagnose_third_moment!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model, tracers, parameters)
+    diagnose_third_moment!(closure_fields.subgrid_cloud, subgrid_distribution(closure), closure_fields, closure, model,
+                           tracers, parameters)
 
     compute_subgrid_cloud!(closure_fields.subgrid_cloud, closure_fields, closure, model, tracers, parameters)
     compute_tke_transport_velocity!(closure_fields.subgrid_cloud, tke_transport(subgrid_distribution(closure)), closure, model)
@@ -1108,7 +1116,8 @@ function compute_mixing_length_and_diffusivities!(closure_fields, closure, model
     compute_mixing_length!(closure_fields.ℓᵐ, closure_fields.ℓˢ, closure_fields.ℓˢᶜ, grid, closure, tracers[TKE_NAME],
                            mixing_length_stratification(closure_mixing_length(closure), closure_fields); parameters)
     compute_column_stability!(closure_fields.column_stability, grid, closure, closure_fields.N², model; parameters)
-    launch!(grid.architecture, grid, parameters, _compute_tke_closure_fields!, closure_fields, grid, closure, model.velocities, tracers)
+    launch!(grid.architecture, grid, parameters, _compute_tke_closure_fields!, closure_fields, grid, closure,
+            model.velocities, tracers)
     return nothing
 end
 
@@ -1177,7 +1186,8 @@ function launch_add_tke_tendencies!(Gⁿ, closure_fields, closure, model)
             model.velocities, model.tracers[TKE_NAME], ρ)
 
     add_dissipative_heating!(Gⁿ, closure_fields.subgrid_cloud, closure_fields, closure, model)
-    add_shear_production_heating!(Gⁿ, closure_stability_functions(closure), closure_fields.subgrid_cloud, closure_fields, closure, model)
+    add_shear_production_heating!(Gⁿ, closure_stability_functions(closure), closure_fields.subgrid_cloud, closure_fields,
+                                  closure, model)
     draw_latent_conversion!(Gⁿ, closure_fields.subgrid_cloud, closure, model)
 
     return nothing

@@ -22,16 +22,16 @@ DowngradientSecondMoments(FT::DataType = Oceananigans.defaults.FloatType; kw...)
 
 Adapt.@adapt_structure DowngradientSecondMoments
 
-@inline vertical_velocity_variance(sm::DowngradientSecondMoments, e) =
-    (sm.ℂʷ₁ * (convert(typeof(e), 2) / 3)) * e
+@inline vertical_velocity_variance(moments::DowngradientSecondMoments, e) =
+    (moments.ℂʷ₁ * (convert(typeof(e), 2) / 3)) * e
 
-@inline function interface_second_moments(sm::DowngradientSecondMoments, τ, Kᶜ, Kᵘ, Δz⁻¹, Δθˡⁱ, Δqᵗ, Δe, Δu, Δv)
+@inline function interface_second_moments(moments::DowngradientSecondMoments, τ, Kᶜ, Kᵘ, Δz⁻¹, Δθˡⁱ, Δqᵗ, Δe, Δu, Δv)
     Δz⁻² = Δz⁻¹ * Δz⁻¹
     τKᶜ = τ * Kᶜ
 
-    θˡⁱ′² = sm.ℂᵛ₁ * τKᶜ * Δz⁻² * Δθˡⁱ * Δθˡⁱ
-    qᵗ′² = sm.ℂᵛ₂ * τKᶜ * Δz⁻² * Δqᵗ * Δqᵗ
-    θˡⁱ′qᵗ′ = sm.ℂᵛ₃ * τKᶜ * Δz⁻² * Δθˡⁱ * Δqᵗ
+    θˡⁱ′² = moments.ℂᵛ₁ * τKᶜ * Δz⁻² * Δθˡⁱ * Δθˡⁱ
+    qᵗ′² = moments.ℂᵛ₂ * τKᶜ * Δz⁻² * Δqᵗ * Δqᵗ
+    θˡⁱ′qᵗ′ = moments.ℂᵛ₃ * τKᶜ * Δz⁻² * Δθˡⁱ * Δqᵗ
 
     w′θˡⁱ′ = -1 * Kᶜ * Δz⁻¹ * Δθˡⁱ
     w′qᵗ′ = -1 * Kᶜ * Δz⁻¹ * Δqᵗ

@@ -52,11 +52,13 @@ function keyword_scalars(Component, FT, defaults::NamedTuple, kw)
     return map(value -> convert(FT, value), Tuple(values))
 end
 
-component_from_keywords(Component, FT, defaults::NamedTuple, kw) = Component{FT}(keyword_scalars(Component, FT, defaults, kw)...)
+component_from_keywords(Component, FT, defaults::NamedTuple, kw) =
+    Component{FT}(keyword_scalars(Component, FT, defaults, kw)...)
 component_from_keywords(Component, FT, defaults::NamedTuple, kw, structural...) =
     Component(keyword_scalars(Component, FT, defaults, kw)..., structural...)
 
-Base.summary(component::AbstractSubgridDistributionComponent) = string(nameof(typeof(component)), type_parameter_summary(component))
+Base.summary(component::AbstractSubgridDistributionComponent) =
+    string(nameof(typeof(component)), type_parameter_summary(component))
 
 type_parameter_summary(component) = isempty(component_scalars(component)) ? "" :
                                     string("{", typeof(first(component_scalars(component))), "}")

@@ -3,8 +3,8 @@ using Oceananigans.Grids: znode
 using Oceananigans.Models: boundary_condition_args
 using Oceananigans.Operators: Δzᶜᶜᶠ
 
-using Breeze.Thermodynamics: isobaric_saturation_adjustment_factor, mixture_heat_capacity, mixture_gas_constant, exner_exponent,
-                             VaporEquivalentExponent, DryExponent
+using Breeze.Thermodynamics: isobaric_saturation_adjustment_factor, mixture_heat_capacity, mixture_gas_constant,
+                             exner_exponent, VaporEquivalentExponent, DryExponent
 using Breeze.TimeSteppers: weighted_sum
 
 using SpecialFunctions: erfc
@@ -19,16 +19,16 @@ using SpecialFunctions: erfc
 
 # θ is the potential temperature density over the continuity density (the dry density on `CompressibleDynamics`);
 # the mass fractions are the moisture densities over the total density.
-@inline function buoyancy_derivativesᶜᶜᶜ(i, j, k, grid, s)
+@inline function buoyancy_derivativesᶜᶜᶜ(i, j, k, grid, state)
     @inbounds begin
-        ρ = s.ρ[i, j, k]
-        θ = s.ρθ[i, j, k] / s.ρᵈ[i, j, k]
-        qᵛᵉ = s.qᵛᵉ[i, j, k]
-        p = s.p[i, j, k]
+        ρ = state.ρ[i, j, k]
+        θ = state.ρθ[i, j, k] / state.ρᵈ[i, j, k]
+        qᵛᵉ = state.qᵛᵉ[i, j, k]
+        p = state.p[i, j, k]
     end
-    q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
-    G = buoyancy_specific_volume_derivative(s.dynamics, i, j, k, grid, s, ρ)
-    b_θ, b_qᵛ, b_qˡ, b_qⁱ = buoyancy_derivatives(θ, p, q, G, s.constants, s.exner_exponent, s.standard_pressure)
+    q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, qᵛᵉ, state.microphysical_fields)
+    G = buoyancy_specific_volume_derivative(state.dynamics, i, j, k, grid, state, ρ)
+    b_θ, b_qᵛ, b_qˡ, b_qⁱ = buoyancy_derivatives(θ, p, q, G, state.constants, state.exner_exponent, state.standard_pressure)
     return b_θ, b_qᵛ, b_qˡ, b_qⁱ, θ, q
 end
 
@@ -36,15 +36,15 @@ end
 # b = g (1 - ρ/ρᵣ) gives G = g ρ/ρᵣ = g - b. On `CompressibleDynamics` the buoyancy of a parcel displaced through a
 # hydrostatic environment is g (α - αₑ)/αₑ, so G = g: the reference state of its buoyancy force (if any) cancels
 # against the reference pressure gradient and does not enter.
-@inline function buoyancy_specific_volume_derivative(dynamics, i, j, k, grid, s, ρ)
-    g = s.constants.gravitational_acceleration
-    b = AtmosphereModels.buoyancy_forceᶜᶜᶜ(i, j, k, grid, s.dynamics, s.T, s.qᵛᵉ,
-                                          s.microphysics, s.microphysical_fields, s.constants) / ρ
+@inline function buoyancy_specific_volume_derivative(dynamics, i, j, k, grid, state, ρ)
+    g = state.constants.gravitational_acceleration
+    b = AtmosphereModels.buoyancy_forceᶜᶜᶜ(i, j, k, grid, state.dynamics, state.T, state.qᵛᵉ,
+                                          state.microphysics, state.microphysical_fields, state.constants) / ρ
     return g - b
 end
 
-@inline buoyancy_specific_volume_derivative(::CompressibleDynamics, i, j, k, grid, s, ρ) =
-    convert(typeof(ρ), s.constants.gravitational_acceleration)
+@inline buoyancy_specific_volume_derivative(::CompressibleDynamics, i, j, k, grid, state, ρ) =
+    convert(typeof(ρ), state.constants.gravitational_acceleration)
 
 @inline function buoyancy_derivatives(θ, p, q, G, constants, exner_exponent_formulation, pˢᵗ)
     Rᵈ = dry_air_gas_constant(constants)
@@ -76,98 +76,112 @@ end
     return b_θ, b_qᵛ, b_qˡ, b_qⁱ
 end
 
-@kernel function _compute_buoyancy_derivatives!(cl, grid, s)
+@kernel function _compute_buoyancy_derivatives!(cloud, grid, state)
     i, j, k = @index(Global, NTuple)
-    b_θ, b_qᵛ, b_qˡ, b_qⁱ, θ, q = buoyancy_derivativesᶜᶜᶜ(i, j, k, grid, s)
-    constants = s.constants
-    κ = exner_exponent(s.exner_exponent, q, constants)
-    Π = (@inbounds(s.p[i, j, k]) / s.standard_pressure)^κ
+    b_θ, b_qᵛ, b_qˡ, b_qⁱ, θ, q = buoyancy_derivativesᶜᶜᶜ(i, j, k, grid, state)
+
+    constants = state.constants
+    p = @inbounds state.p[i, j, k]
+    pˢᵗ = state.standard_pressure
+    κ = exner_exponent(state.exner_exponent, q, constants)
+    Π = (p / pˢᵗ)^κ
     ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
+
     @inbounds begin
-        cl.b_θ[i, j, k] = b_θ
-        cl.b_qᵛ[i, j, k] = b_qᵛ
-        cl.b_qˡ[i, j, k] = b_qˡ
-        cl.ĉᵖΠ[i, j, k] = ĉᵖ * Π
+        cloud.b_θ[i, j, k] = b_θ
+        cloud.b_qᵛ[i, j, k] = b_qᵛ
+        cloud.b_qˡ[i, j, k] = b_qˡ
+        cloud.ĉᵖΠ[i, j, k] = ĉᵖ * Π
     end
-    store_cell_value!(cl.b_qⁱ, i, j, k, b_qⁱ)
+    store_cell_value!(cloud.b_qⁱ, i, j, k, b_qⁱ)
 end
 
 compute_buoyancy_derivatives!(fields, model, parameters = :xyz) = nothing
 
 # Over the columns of `parameters`, those on which the evaluation of the closure fields reads the derivatives: they depend
 # on the state of their own cell, whose halos are filled
-function compute_buoyancy_derivatives!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, model, parameters = :xyz)
+function compute_buoyancy_derivatives!(fields::AppliedFluxCloudFields, model, parameters = :xyz)
     grid = model.grid
-    s = applied_flux_state(model)
-    launch!(grid.architecture, grid, parameters, _compute_buoyancy_derivatives!, fields.cloud, grid, s)
-    launch!(grid.architecture, grid, parameters, _store_applied_stratification!, fields.cloud, grid, s)
+    state = applied_flux_state(model)
+    launch!(grid.architecture, grid, parameters, _compute_buoyancy_derivatives!, fields.cloud, grid, state)
+    launch!(grid.architecture, grid, parameters, _store_applied_stratification!, fields.cloud, grid, state)
     return nothing
 end
 
-@inline applied_buoyancy_conversionᶜᶜᶠ(i, j, k, grid, s, cl, Kᶜ) =
-    - @inbounds(Kᶜ[i, j, k]) * applied_stratificationᶜᶜᶠ(i, j, k, grid, s, cl)
+@inline applied_buoyancy_conversionᶜᶜᶠ(i, j, k, grid, state, cloud, Kᶜ) =
+    - @inbounds(Kᶜ[i, j, k]) * applied_stratificationᶜᶜᶠ(i, j, k, grid, state, cloud)
 
-@inline function current_moisture_fractionsᶜᶜᶜ(i, j, k, grid, s)
+@inline function current_moisture_fractionsᶜᶜᶜ(i, j, k, grid, state)
     @inbounds begin
-        ρ = s.ρ[i, j, k]
-        qᵛᵉ = s.ρqᵛᵉ[i, j, k] / ρ
-        qᵛᵉₛ = s.qᵛᵉ[i, j, k]
+        ρ = state.ρ[i, j, k]
+        qᵛᵉ = state.ρqᵛᵉ[i, j, k] / ρ
+        qᵛᵉₛ = state.qᵛᵉ[i, j, k]
     end
-    q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉₛ, s.microphysical_fields)
+    q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, qᵛᵉₛ, state.microphysical_fields)
     return MoistureMassFractions(q.vapor + (qᵛᵉ - qᵛᵉₛ), q.liquid, q.ice)
 end
 
-# The stratification N²ᵇ of the applied fluxes at the interior faces. Every pass of the static stability and the conversions of
-# both cells beside a face read it. It is stored with the buoyancy derivatives of an evaluation of the closure fields, and
-# again for the state that the implicit solves produced
-@inline applied_stratificationᶜᶜᶠ(i, j, k, grid, s, cl) = @inbounds cl.N²ᵇ[i, j, k]
+# The stratification N²ᵇ of the applied fluxes at the interior faces. Every pass of the static stability and the
+# conversions of both cells beside a face read it. It is stored with the buoyancy derivatives of an evaluation of the
+# closure fields, and again for the state that the implicit solves produced
+@inline applied_stratificationᶜᶜᶠ(i, j, k, grid, state, cloud) = @inbounds cloud.N²ᵇ[i, j, k]
 
-@kernel function _store_applied_stratification!(cl, grid, s)
+@kernel function _store_applied_stratification!(cloud, grid, state)
     i, j, k = @index(Global, NTuple)
-    @inbounds cl.N²ᵇ[i, j, k] = evaluated_applied_stratificationᶜᶜᶠ(i, j, max(k, 2), grid, s, cl)
+    @inbounds cloud.N²ᵇ[i, j, k] = evaluated_applied_stratificationᶜᶜᶠ(i, j, max(k, 2), grid, state, cloud)
 end
 
-@inline function evaluated_applied_stratificationᶜᶜᶠ(i, j, k, grid, s, cl)
+@inline function evaluated_applied_stratificationᶜᶜᶠ(i, j, k, grid, state, cloud)
     @inbounds begin
-        ρ⁺ = s.ρ[i, j, k]
-        ρ⁻ = s.ρ[i, j, k-1]
-        θ⁺ = s.ρθ[i, j, k] / s.ρᵈ[i, j, k]
-        θ⁻ = s.ρθ[i, j, k-1] / s.ρᵈ[i, j, k-1]
-        q⁺ = current_moisture_fractionsᶜᶜᶜ(i, j, k, grid, s)
-        q⁻ = current_moisture_fractionsᶜᶜᶜ(i, j, k-1, grid, s)
-        Δb = (cl.b_θ[i, j, k] + cl.b_θ[i, j, k-1]) / 2 * (θ⁺ - θ⁻) +
-             (cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]) / 2 * (q⁺.vapor - q⁻.vapor) +
-             (cl.b_qˡ[i, j, k] + cl.b_qˡ[i, j, k-1]) / 2 * (q⁺.liquid - q⁻.liquid) +
-             (cl.b_qⁱ[i, j, k] + cl.b_qⁱ[i, j, k-1]) / 2 * (q⁺.ice - q⁻.ice)
+        ρ⁺ = state.ρ[i, j, k]
+        ρ⁻ = state.ρ[i, j, k-1]
+        θ⁺ = state.ρθ[i, j, k] / state.ρᵈ[i, j, k]
+        θ⁻ = state.ρθ[i, j, k-1] / state.ρᵈ[i, j, k-1]
+        q⁺ = current_moisture_fractionsᶜᶜᶜ(i, j, k, grid, state)
+        q⁻ = current_moisture_fractionsᶜᶜᶜ(i, j, k-1, grid, state)
+
+        Δb = (cloud.b_θ[i, j, k] + cloud.b_θ[i, j, k-1]) / 2 * (θ⁺ - θ⁻) +
+             (cloud.b_qᵛ[i, j, k] + cloud.b_qᵛ[i, j, k-1]) / 2 * (q⁺.vapor - q⁻.vapor) +
+             (cloud.b_qˡ[i, j, k] + cloud.b_qˡ[i, j, k-1]) / 2 * (q⁺.liquid - q⁻.liquid) +
+             (cloud.b_qⁱ[i, j, k] + cloud.b_qⁱ[i, j, k-1]) / 2 * (q⁺.ice - q⁻.ice)
+
         return Δb / Δzᶜᶜᶠ(i, j, k, grid)
     end
 end
 
 @inline function half_cell_weights(i, j, k, grid, ρ)
+    z⁻ = znode(i, j, k, grid, Center(), Center(), Face())
     zᶜ = znode(i, j, k, grid, Center(), Center(), Center())
-    wˡᵒʷ = ℑzᵃᵃᶠ(i, j, k, grid, ρ) * (zᶜ - znode(i, j, k, grid, Center(), Center(), Face()))
-    wᵘᵖ = ℑzᵃᵃᶠ(i, j, k + 1, grid, ρ) * (znode(i, j, k + 1, grid, Center(), Center(), Face()) - zᶜ)
+    z⁺ = znode(i, j, k+1, grid, Center(), Center(), Face())
+    wˡᵒʷ = ℑzᵃᵃᶠ(i, j, k, grid, ρ) * (zᶜ - z⁻)
+    wᵘᵖ = ℑzᵃᵃᶠ(i, j, k+1, grid, ρ) * (z⁺ - zᶜ)
     ρΔz = @inbounds ρ[i, j, k] * Δzᶜᶜᶜ(i, j, k, grid)
     return wˡᵒʷ, wᵘᵖ, ρΔz
 end
 
-@inline function interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, shear)
+@inline function interior_conversionsᶜᶜᶜ(i, j, k, grid, state, cloud, Kᶜ, Kᵘ, shear)
     Nz = size(grid, 3)
     FT = grid_float_type(grid)
     kˡᵒʷ = max(k, 2)
     kᵘᵖ = min(k + 1, Nz)
-    Bˡᵒʷ = ifelse(k > 1, applied_buoyancy_conversionᶜᶜᶠ(i, j, kˡᵒʷ, grid, s, cl, Kᶜ), zero(FT))
-    Bᵘᵖ = ifelse(k < Nz, applied_buoyancy_conversionᶜᶜᶠ(i, j, kᵘᵖ, grid, s, cl, Kᶜ), zero(FT))
-    Lˡᵒʷ = ifelse(k > 1, latent_conversionᶜᶜᶠ(i, j, kˡᵒʷ, grid, cl, Kᶜ), zero(FT))
-    Lᵘᵖ = ifelse(k < Nz, latent_conversionᶜᶜᶠ(i, j, kᵘᵖ, grid, cl, Kᶜ), zero(FT))
+
+    Bˡᵒʷ = ifelse(k > 1, applied_buoyancy_conversionᶜᶜᶠ(i, j, kˡᵒʷ, grid, state, cloud, Kᶜ), zero(FT))
+    Bᵘᵖ = ifelse(k < Nz, applied_buoyancy_conversionᶜᶜᶠ(i, j, kᵘᵖ, grid, state, cloud, Kᶜ), zero(FT))
+    Lˡᵒʷ = ifelse(k > 1, latent_conversionᶜᶜᶠ(i, j, kˡᵒʷ, grid, cloud, Kᶜ), zero(FT))
+    Lᵘᵖ = ifelse(k < Nz, latent_conversionᶜᶜᶠ(i, j, kᵘᵖ, grid, cloud, Kᶜ), zero(FT))
     Pˡᵒʷ = ifelse(k > 1, shear_productionᶜᶜᶠ(i, j, kˡᵒʷ, grid, Kᵘ, shear), zero(FT))
     Pᵘᵖ = ifelse(k < Nz, shear_productionᶜᶜᶠ(i, j, kᵘᵖ, grid, Kᵘ, shear), zero(FT))
-    wˡᵒʷ, wᵘᵖ, ρΔz = half_cell_weights(i, j, k, grid, s.ρ)
-    return (wˡᵒʷ * Bˡᵒʷ + wᵘᵖ * Bᵘᵖ) / ρΔz, (wˡᵒʷ * Pˡᵒʷ + wᵘᵖ * Pᵘᵖ) / ρΔz, (wˡᵒʷ * Lˡᵒʷ + wᵘᵖ * Lᵘᵖ) / ρΔz
+
+    wˡᵒʷ, wᵘᵖ, ρΔz = half_cell_weights(i, j, k, grid, state.ρ)
+    B = (wˡᵒʷ * Bˡᵒʷ + wᵘᵖ * Bᵘᵖ) / ρΔz
+    P = (wˡᵒʷ * Pˡᵒʷ + wᵘᵖ * Pᵘᵖ) / ρΔz
+    Bᴸ = (wˡᵒʷ * Lˡᵒʷ + wᵘᵖ * Lᵘᵖ) / ρΔz
+
+    return B, P, Bᴸ
 end
 
-# The shear production is that of the resolved wind: from the S² of the evaluation where that is stored and is the shear of the
-# resolved wind alone, else from the velocities
+# The shear production is that of the resolved wind: from the S² of the evaluation where that is stored and is the shear
+# of the resolved wind alone, else from the velocities
 resolved_shear(S², shear, velocities) = velocities
 resolved_shear(S²::AbstractArray, ::GridMeanShear, velocities) = S²
 
@@ -175,49 +189,57 @@ resolved_shear(S²::AbstractArray, ::GridMeanShear, velocities) = S²
 @inline shear_productionᶜᶜᶠ(i, j, k, grid, Kᵘ, velocities::NamedTuple) =
     shear_productionᶜᶜᶠ(i, j, k, grid, Kᵘ, velocities.u, velocities.v)
 
-@inline latent_conversionᶜᶜᶠ(i, j, k, grid, cl, Kᶜ) = @inbounds Kᶜ[i, j, k] * cl.ΔN²ᴸ[i, j, k]
+@inline latent_conversionᶜᶜᶠ(i, j, k, grid, cloud, Kᶜ) = @inbounds Kᶜ[i, j, k] * cloud.ΔN²ᴸ[i, j, k]
 
 # The conversions of the fluxes through the bottom boundary, in the bottom cell
-@inline function surface_conversions(i, j, grid, s, cl, u, v, bottom_bcs, bc_args)
-    Jᶿ = bottom_boundary_flux(bottom_bcs.ρθ, i, j, grid, s.ρθ, bc_args...)
-    Jᵛ = bottom_boundary_flux(bottom_bcs.ρqᵛᵉ, i, j, grid, s.ρqᵛᵉ, bc_args...)
-    𝒯ˣ = bottom_boundary_flux(bottom_bcs.ρu, i, j, grid, s.ρu, bc_args...)
-    𝒯ʸ = bottom_boundary_flux(bottom_bcs.ρv, i, j, grid, s.ρv, bc_args...)
-    h = znode(i, j, 1, grid, Center(), Center(), Center()) - znode(i, j, 1, grid, Center(), Center(), Face())
+@inline function surface_conversions(i, j, grid, state, cloud, u, v, bottom_bcs, bc_args)
+    Jᶿ = bottom_boundary_flux(bottom_bcs.ρθ, i, j, grid, state.ρθ, bc_args...)
+    Jᵛ = bottom_boundary_flux(bottom_bcs.ρqᵛᵉ, i, j, grid, state.ρqᵛᵉ, bc_args...)
+    𝒯ˣ = bottom_boundary_flux(bottom_bcs.ρu, i, j, grid, state.ρu, bc_args...)
+    𝒯ʸ = bottom_boundary_flux(bottom_bcs.ρv, i, j, grid, state.ρv, bc_args...)
+
+    zᶜ = znode(i, j, 1, grid, Center(), Center(), Center())
+    zˢ = znode(i, j, 1, grid, Center(), Center(), Face())
+    h = zᶜ - zˢ
+
     @inbounds begin
-        ρΔz = s.ρ[i, j, 1] * Δzᶜᶜᶜ(i, j, 1, grid)
+        ρΔz = state.ρ[i, j, 1] * Δzᶜᶜᶜ(i, j, 1, grid)
         # The flux of ρθ is ρᵈ w′θ′, that of the vapor ρ w′qᵛ′
-        Bˢ = h * (cl.b_θ[i, j, 1] * Jᶿ * (s.ρ[i, j, 1] / s.ρᵈ[i, j, 1]) + cl.b_qᵛ[i, j, 1] * Jᵛ) / ρΔz
+        Bˢ = h * (cloud.b_θ[i, j, 1] * Jᶿ * (state.ρ[i, j, 1] / state.ρᵈ[i, j, 1]) + cloud.b_qᵛ[i, j, 1] * Jᵛ) / ρΔz
         Pˢ = -(u[i, j, 1] * 𝒯ˣ + v[i, j, 1] * 𝒯ʸ) / ρΔz
     end
+
     return Bˢ, Pˢ
 end
 
 # One store per column: a kernel over the cells would store from the bottom cell alone, a conditional store that
 # Reactant raises to a reduction it cannot differentiate
-@kernel function _compute_surface_conversions!(cl, grid, s, u, v, bottom_bcs, bc_args)
+@kernel function _compute_surface_conversions!(cloud, grid, state, u, v, bottom_bcs, bc_args)
     i, j = @index(Global, NTuple)
-    Bˢ, Pˢ = surface_conversions(i, j, grid, s, cl, u, v, bottom_bcs, bc_args)
+    Bˢ, Pˢ = surface_conversions(i, j, grid, state, cloud, u, v, bottom_bcs, bc_args)
     @inbounds begin
-        cl.Bˢ[i, j, 1] = Bˢ
-        cl.Pˢ[i, j, 1] = Pˢ
+        cloud.Bˢ[i, j, 1] = Bˢ
+        cloud.Pˢ[i, j, 1] = Pˢ
     end
 end
 
-@kernel function _compute_applied_flux_conversions!(cl, grid, closure, s, Kᶜ, Kᵘ, shear, e)
+@kernel function _compute_applied_flux_conversions!(cloud, grid, closure, state, Kᶜ, Kᵘ, shear, e)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
-    B, P, Bᴸ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, shear)
-    Bˢ = ifelse(k == 1, @inbounds(cl.Bˢ[i, j, 1]), zero(B))
-    Pˢ = ifelse(k == 1, @inbounds(cl.Pˢ[i, j, 1]), zero(P))
+
+    B, P, Bᴸ = interior_conversionsᶜᶜᶜ(i, j, k, grid, state, cloud, Kᶜ, Kᵘ, shear)
+    Bˢ = ifelse(k == 1, @inbounds(cloud.Bˢ[i, j, 1]), zero(B))
+    Pˢ = ifelse(k == 1, @inbounds(cloud.Pˢ[i, j, 1]), zero(P))
     B = B + Bˢ + Bᴸ
+
     @inbounds begin
-        cl.B[i, j, k] = B
-        cl.Bᴸ[i, j, k] = Bᴸ
-        cl.P[i, j, k] = P + Pˢ
-        cl.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
+        cloud.B[i, j, k] = B
+        cloud.Bᴸ[i, j, k] = Bᴸ
+        cloud.P[i, j, k] = P + Pˢ
+        cloud.ωᴮ[i, j, k] = -min(0, B) / applied_flux_buoyancy_sink_tke(i, j, k, grid, closure_ij, e)
     end
-    store_latent_buoyancy_production!(latent_stratification(closure_ij.static_stability), cl, i, j, k, grid, s, Kᶜ)
+
+    store_latent_buoyancy_production!(latent_stratification(closure_ij.static_stability), cloud, i, j, k, grid, state, Kᶜ)
 end
 
 # The stratification of the latent correction of a static stability: that of its `CondensateFluxFraction`, or `nothing`
@@ -225,7 +247,7 @@ end
 @inline latent_stratification(ss::SaturationWeightedStaticStability{<:CondensateFluxFraction}) = ss.fraction.stratification
 
 # The part of the buoyancy production of a cell that the condensate flux carries, for a stratification that stores it
-@inline store_latent_buoyancy_production!(stratification, cl, i, j, k, grid, s, Kᶜ) = nothing
+@inline store_latent_buoyancy_production!(stratification, cloud, i, j, k, grid, state, Kᶜ) = nothing
 
 # `ρ` is the total density, of the mass fractions and of the TKE density; `ρᵈ` the continuity density (the dry
 # density on `CompressibleDynamics`), of the potential temperature density and the momentum.
@@ -253,9 +275,9 @@ function applied_flux_state(model)
             stored_water = nothing)
 end
 
-# The state during an evaluation of the closure fields, which does not change it: with the θʷ and qʷ that the evaluation stored
-# at its start, if the distribution stores them
-evaluated_state(model, cl) = merge(applied_flux_state(model), (; cl.stored_water))
+# The state during an evaluation of the closure fields, which does not change it: with the θʷ and qʷ that the evaluation
+# stored at its start, if the distribution stores them
+evaluated_state(model, cloud) = merge(applied_flux_state(model), (; cloud.stored_water))
 
 function applied_flux_bottom_bcs(model)
     ρθ = distribution_potential_temperature_density(model)
@@ -268,23 +290,25 @@ end
 compute_applied_flux_conversions!(fields, closure_fields, closure, model, tracers, parameters) = nothing
 
 # Over the columns of `parameters`
-function compute_applied_flux_conversions!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
+function compute_applied_flux_conversions!(fields::AppliedFluxCloudFields, closure_fields, closure, model, tracers,
                                            parameters)
     grid = model.grid
     arch = grid.architecture
-    cl = fields.cloud
-    s = applied_flux_state(model)
+    cloud = fields.cloud
+    state = applied_flux_state(model)
     u, v = model.velocities.u, model.velocities.v
-    launch!(arch, grid, column_kernel_parameters(parameters), _compute_surface_conversions!, cl, grid, s, u, v,
+
+    launch!(arch, grid, column_kernel_parameters(parameters), _compute_surface_conversions!, cloud, grid, state, u, v,
             applied_flux_bottom_bcs(model), boundary_condition_args(model))
-    launch!(arch, grid, parameters, _compute_applied_flux_conversions!, cl, grid, closure, s, closure_fields.Kᶜ,
+
+    launch!(arch, grid, parameters, _compute_applied_flux_conversions!, cloud, grid, closure, state, closure_fields.Kᶜ,
             closure_fields.Kᵘ, resolved_shear(closure_fields.S², closure_shear(closure), (; u, v)), tracers[TKE_NAME])
     return nothing
 end
 
 @inline tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields, closure_fields, u, v) =
     shear_production(i, j, k, grid, closure_fields.Kᵘ, u, u, v, v)
-@inline tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, u, v) =
+@inline tke_shear_productionᶜᶜᶜ(i, j, k, grid, fields::AppliedFluxCloudFields, closure_fields, u, v) =
     @inbounds fields.cloud.P[i, j, k]
 
 # Only a closure with a subgrid distribution updates its diffusivities with the solved TKE. Otherwise no solve reads
@@ -309,20 +333,22 @@ end
 @inline on_right_boundary(::Type{<:TwoSided{<:Any, <:BoundarySide}}, i, N) = i == N + 1
 @inline on_boundary(topology, i, N) = on_left_boundary(topology, i) | on_right_boundary(topology, i, N)
 
-@inline off_boundary_x_faces(i, j, k, grid, f, args...) = f(i, j, k, grid, args...) * !on_boundary(topology(grid, 1), i, grid.Nx)
-@inline off_boundary_y_faces(i, j, k, grid, f, args...) = f(i, j, k, grid, args...) * !on_boundary(topology(grid, 2), j, grid.Ny)
+@inline off_boundary_x_faces(i, j, k, grid, f, args...) =
+    f(i, j, k, grid, args...) * !on_boundary(topology(grid, 1), i, grid.Nx)
+@inline off_boundary_y_faces(i, j, k, grid, f, args...) =
+    f(i, j, k, grid, args...) * !on_boundary(topology(grid, 2), j, grid.Ny)
 
-@inline function implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, (ρu⁻, ρv⁻), Δt)
-    δ² = ℑxᶜᵃᵃ(i, j, k, grid, off_boundary_x_faces, squared_increment, s.ρu, ρu⁻) +
-         ℑyᵃᶜᵃ(i, j, k, grid, off_boundary_y_faces, squared_increment, s.ρv, ρv⁻)
-    ρᵢ = @inbounds s.ρᵈ[i, j, k]
+@inline function implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, state, (ρu⁻, ρv⁻), Δt)
+    δ² = ℑxᶜᵃᵃ(i, j, k, grid, off_boundary_x_faces, squared_increment, state.ρu, ρu⁻) +
+         ℑyᵃᶜᵃ(i, j, k, grid, off_boundary_y_faces, squared_increment, state.ρv, ρv⁻)
+    ρᵢ = @inbounds state.ρᵈ[i, j, k]
     return δ² / (ρᵢ * ρᵢ) / (2 * Δt)
 end
 
 # The conversions of the state of the start of the stage: those of the surface fluxes are in the bottom cell
-@inline function stage_state_conversion(cl, i, j, k)
-    surface = @inbounds cl.Pˢ[i, j, 1] + cl.Bˢ[i, j, 1]
-    return ifelse(k == 1, surface, zero(surface)) + @inbounds cl.Bᴸ[i, j, k]
+@inline function stage_state_conversion(cloud, i, j, k)
+    surface = @inbounds cloud.Pˢ[i, j, 1] + cloud.Bˢ[i, j, 1]
+    return ifelse(k == 1, surface, zero(surface)) + @inbounds cloud.Bᴸ[i, j, k]
 end
 
 #####
@@ -330,7 +356,7 @@ end
 #####
 
 @inline buoyancy_sink_tke(i, j, k, grid, fields, closure, e) = @inbounds max(e[i, j, k], closure.minimum_tke)
-@inline buoyancy_sink_tke(i, j, k, grid, ::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, e) =
+@inline buoyancy_sink_tke(i, j, k, grid, ::AppliedFluxCloudFields, closure, e) =
     applied_flux_buoyancy_sink_tke(i, j, k, grid, closure, e)
 
 @inline squared_turbulent_velocityᶜᶜᶠ(i, j, k, grid, closure, e) = ℑzᵃᵃᶠ(i, j, k, grid, turbulent_velocityᶜᶜᶜ, closure, e)^2
@@ -343,18 +369,23 @@ end
 @inline function applied_flux_buoyancy_sink_tke(i, j, k, grid, closure, e)
     FT = grid_float_type(grid)
     Nz = size(grid, 3)
+
+    z⁻ = znode(i, j, k, grid, Center(), Center(), Face())
     zᶜ = znode(i, j, k, grid, Center(), Center(), Center())
-    wˡᵒʷ = ifelse(k > 1, zᶜ - znode(i, j, k, grid, Center(), Center(), Face()), zero(FT))
-    wᵘᵖ = ifelse(k < Nz, znode(i, j, k + 1, grid, Center(), Center(), Face()) - zᶜ, zero(FT))
-    u²ˡᵒʷ = squared_turbulent_velocityᶜᶜᶠ(i, j, max(k, 2), grid, closure, e)
-    u²ᵘᵖ = squared_turbulent_velocityᶜᶜᶠ(i, j, min(k + 1, Nz), grid, closure, e)
+    z⁺ = znode(i, j, k+1, grid, Center(), Center(), Face())
+    wˡᵒʷ = ifelse(k > 1, zᶜ - z⁻, zero(FT))
+    wᵘᵖ = ifelse(k < Nz, z⁺ - zᶜ, zero(FT))
     w = wˡᵒʷ + wᵘᵖ
     one_level = w == 0
+
+    u²ˡᵒʷ = squared_turbulent_velocityᶜᶜᶠ(i, j, max(k, 2), grid, closure, e)
+    u²ᵘᵖ = squared_turbulent_velocityᶜᶜᶠ(i, j, min(k + 1, Nz), grid, closure, e)
     ū² = (wˡᵒʷ * u²ˡᵒʷ + wᵘᵖ * u²ᵘᵖ) / ifelse(one_level, one(FT), w)
+
     return ifelse(one_level, turbulent_velocityᶜᶜᶜ(i, j, k, grid, closure, e)^2, ū²)
 end
 
-const AppliedFluxClosureFields = TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:SubgridCloudFields{<:AppliedFluxEnergetics}}
+const AppliedFluxClosureFields = TKEClosureFields{<:Any, <:Any, <:Any, <:Any, <:Any, <:AppliedFluxCloudFields}
 
 @inline function squared_combination_increment(i, j, k, grid, ρu, Gρu, ρu⁰, Δt)
     @inbounds δ = ρu[i, j, k] + Δt * Gρu[i, j, k] - ρu⁰[i, j, k]
@@ -372,18 +403,20 @@ end
 end
 
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
-                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
-                                                             combination::ConvexCombination)
-    cl = closure_fields.subgrid_cloud.cloud
+                                                            closure::VerticallyImplicitTKEClosure, model, Δt,
+                                                            combination::ConvexCombination)
+    grid = model.grid
+    cloud = closure_fields.subgrid_cloud.cloud
+    ρu, ρv = model.momentum.ρu, model.momentum.ρv
     α = combination.α
     U⁰ = combination.step_start_state
     Gⁿ = combination.tendencies
-    @apply_regionally fill!(cl.stage_time_step, α * Δt)
-    grid = model.grid
-    ρu, ρv = model.momentum.ρu, model.momentum.ρv
+
+    @apply_regionally fill!(cloud.stage_time_step, α * Δt)
+
     # The momentum and U⁰ have the halos that `update_state!` filled, each at its own time
     fill_halo_regions!((Gⁿ.ρu, Gⁿ.ρv))
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, cl.stage_combination,
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _stage_combination_kinetic_energy!, cloud.stage_combination,
                               grid, ρu, ρv, Gⁿ.ρu, Gⁿ.ρv, U⁰.ρu, U⁰.ρv,
                               total_density(model.dynamics), continuity_density(model.dynamics), Δt, α)
     return nothing
@@ -395,11 +428,11 @@ stored_stages(closure_fields, ::Nothing) =
     throw(ArgumentError("These closure fields were built without a number of stages, so they cannot store the energy budget " *
                         "of a multistage time step. Build them with build_atmosphere_closure_fields, as AtmosphereModel does."))
 
-@kernel function _store_stage_exchange!(x, cl)
+@kernel function _store_stage_exchange!(x, cloud)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
-        B = cl.B[i, j, k]
-        x[i, j, k] = stage_state_conversion(cl, i, j, k) - cl.P[i, j, k] - max(B, zero(B))
+        B = cloud.B[i, j, k]
+        x[i, j, k] = stage_state_conversion(cloud, i, j, k) - cloud.P[i, j, k] - max(B, zero(B))
     end
 end
 
@@ -429,19 +462,20 @@ end
 end
 
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
-                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
-                                                             recombination::StageRecombination)
-    cl = closure_fields.subgrid_cloud.cloud
-    @apply_regionally fill!(cl.stage_time_step, Δt)
+                                                            closure::VerticallyImplicitTKEClosure, model, Δt,
+                                                            recombination::StageRecombination)
     grid = model.grid
     arch = grid.architecture
+    cloud = closure_fields.subgrid_cloud.cloud
     stored = stored_stages(closure_fields)
-    i = recombination.stage
     X = stored.recombined_exchange
+    i = recombination.stage
+
+    @apply_regionally fill!(cloud.stage_time_step, Δt)
 
     # No later stage reads the exchange of the last one, which is formed where its combination goes
     xᵢ = i < recombination.stages ? stored.exchange[i] : X
-    @apply_regionally launch!(arch, grid, :xyz, _store_stage_exchange!, xᵢ, cl)
+    @apply_regionally launch!(arch, grid, :xyz, _store_stage_exchange!, xᵢ, cloud)
     @apply_regionally launch!(arch, grid, :xyz, _recombine_stage_exchange!, X, (stored.exchange[1:i-1]..., xᵢ),
                               recombination.tendency_weights)
 
@@ -451,25 +485,28 @@ function AtmosphereModels.closure_before_stage_combination!(closure_fields::Appl
         copy_parent!(stored.momentum[i-1].ρu, ρu)
         copy_parent!(stored.momentum[i-1].ρv, ρv)
     end
+
     Uⁿ = recombination.step_start_state
     ρus = (Uⁿ.ρu, ntuple(j -> stored.momentum[j].ρu, i - 1)...)
     ρvs = (Uⁿ.ρv, ntuple(j -> stored.momentum[j].ρv, i - 1)...)
-    @apply_regionally launch!(arch, grid, :xyz, _stage_recombination_kinetic_energy!, cl.stage_combination, grid, ρus, ρvs,
+    @apply_regionally launch!(arch, grid, :xyz, _stage_recombination_kinetic_energy!, cloud.stage_combination, grid, ρus, ρvs,
                               recombination.state_weights, total_density(model.dynamics), continuity_density(model.dynamics))
+
     return nothing
 end
 
 # A stage that starts from Uⁿ recombines nothing: the recombined exchange is the stage's own, and the kinetic energy of
 # the recombination of states is zero
 function AtmosphereModels.closure_before_stage_combination!(closure_fields::AppliedFluxClosureFields,
-                                                             closure::VerticallyImplicitTKEClosure, model, Δt,
-                                                             ::StepStartCombination)
-    cl = closure_fields.subgrid_cloud.cloud
-    @apply_regionally fill!(cl.stage_time_step, Δt)
+                                                            closure::VerticallyImplicitTKEClosure, model, Δt,
+                                                            ::StepStartCombination)
     grid = model.grid
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_stage_exchange!,
-                              stored_stages(closure_fields).recombined_exchange, cl)
-    @apply_regionally fill!(cl.stage_combination, 0)
+    cloud = closure_fields.subgrid_cloud.cloud
+    X = stored_stages(closure_fields).recombined_exchange
+
+    @apply_regionally fill!(cloud.stage_time_step, Δt)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_stage_exchange!, X, cloud)
+    @apply_regionally fill!(cloud.stage_combination, 0)
     return nothing
 end
 
@@ -490,18 +527,20 @@ recombined_stage_exchange(stages) = stages.recombined_exchange
 end
 
 function AtmosphereModels.closure_before_implicit_solve!(closure_fields::AppliedFluxClosureFields,
-                                                          closure::VerticallyImplicitTKEClosure, model, name, scratch)
+                                                         closure::VerticallyImplicitTKEClosure, model, name, scratch)
     # Both momentum components are still unsolved here. Connected regions rotate them as a pair.
     if name === :ρu
         # The boundary faces keep the values of the tendencies: `_correct_tke_to_solved_conversions!` leaves them out
+        grid = model.grid
         ρu, ρv = model.momentum.ρu, model.momentum.ρv
         ρu⁻, ρv⁻ = scratch.ρu, scratch.ρv
-        grid = model.grid
         @apply_regionally launch!(grid.architecture, grid, :xyz, _copy_horizontal_momentum!, ρu⁻, ρv⁻, ρu, ρv)
         fill_halo_regions!((ρu⁻, ρv⁻))
     end
-    pre = closure_fields.subgrid_cloud.presolve
-    name ∈ keys(pre) && copy_parent!(pre[name], Oceananigans.prognostic_fields(model)[name])
+
+    presolve = closure_fields.subgrid_cloud.presolve
+    name ∈ keys(presolve) && copy_parent!(presolve[name], Oceananigans.prognostic_fields(model)[name])
+
     name === TKE_NAME && take_stable_conversion!(closure_fields, closure, model)
     return nothing
 end
@@ -515,25 +554,29 @@ end
 # which is -Δt B⁻ as Δt → 0 and never more than e, however large -Δt B⁻ / e is. Taken explicitly, the sink would
 # overshoot e wherever -Δt B⁻ / e > 1 / (1 + Δt ω) (ω the dissipation rate), and the TKE of a stable layer would flip
 # from step to step. The solve keeps the dissipation rate alone.
-@kernel function _take_stable_conversion!(ρe, Lᵉ, cl, grid, ρ)
+@kernel function _take_stable_conversion!(ρe, Lᵉ, cloud, grid, ρ)
     i, j, k = @index(Global, NTuple)
     active = !inactive_cell(i, j, k, grid)
     @inbounds begin
-        Δt = cl.stage_time_step[1, 1, 1]
-        x = -Δt * min(cl.B[i, j, k], zero(Δt))
+        Δt = cloud.stage_time_step[1, 1, 1]
+        x = -Δt * min(cloud.B[i, j, k], zero(Δt))
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         paid = ifelse(e > 0, e * x / ifelse(e > 0, e + x, one(e)), zero(e))
-        Lᵉ[i, j, k] += cl.ωᴮ[i, j, k] * active # the dissipation rate alone
-        cl.ωᴮ[i, j, k] = -paid / Δt * active   # Bⁱ⁻, from here to the end of the stage
+
+        Lᵉ[i, j, k] += cloud.ωᴮ[i, j, k] * active # the dissipation rate alone
+        cloud.ωᴮ[i, j, k] = -paid / Δt * active   # Bⁱ⁻, from here to the end of the stage
         ρe[i, j, k] -= ρᵢ * paid * active
     end
 end
 
 function take_stable_conversion!(closure_fields, closure, model)
     grid = model.grid
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _take_stable_conversion!, model.tracers[TKE_NAME], closure_fields.Lᵉ,
-                              closure_fields.subgrid_cloud.cloud, grid, total_density(model.dynamics))
+    ρ = total_density(model.dynamics)
+    ρe = model.tracers[TKE_NAME]
+    Lᵉ = closure_fields.Lᵉ
+    cloud = closure_fields.subgrid_cloud.cloud
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _take_stable_conversion!, ρe, Lᵉ, cloud, grid, ρ)
     return nothing
 end
 
@@ -563,81 +606,89 @@ end
 @inline store_dissipation!(budget, i, j, k, ε) = @inbounds budget.ε[i, j, k] = ε
 
 # The TKE density is per total density ρ, the potential temperature density per continuity density ρᵈ
-@kernel function _heat_by_implicit_dissipation!(ρθ, cl, budget, grid, Lᵉ, ρe, ρ, ρᵈ, Δt)
+@kernel function _heat_by_implicit_dissipation!(ρθ, cloud, budget, grid, Lᵉ, ρe, ρ, ρᵈ, Δt)
     i, j, k = @index(Global, NTuple)
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
         ε = -Lᵉ[i, j, k] * e # the solve of the TKE kept the dissipation rate alone
         store_dissipation!(budget, i, j, k, ε)
-        ρθ[i, j, k] += Δt * ρᵈ[i, j, k] * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
+        ρθ[i, j, k] += Δt * ρᵈ[i, j, k] * ε / cloud.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
     end
 end
 
 function AtmosphereModels.closure_before_thermodynamic_solve!(closure_fields::AppliedFluxClosureFields,
-                                                               closure::VerticallyImplicitTKEClosure, model, Δt)
-    fields = closure_fields.subgrid_cloud
+                                                              closure::VerticallyImplicitTKEClosure, model, Δt)
     grid = model.grid
+    fields = closure_fields.subgrid_cloud
+    ρ = total_density(model.dynamics)
+    ρᵈ = continuity_density(model.dynamics)
     ρθ = distribution_potential_temperature_density(model)
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ,
-                              fields.cloud, fields.budget, grid, closure_fields.Lᵉ, model.tracers[TKE_NAME], total_density(model.dynamics),
-                              continuity_density(model.dynamics), Δt)
+    ρe = model.tracers[TKE_NAME]
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _heat_by_implicit_dissipation!, ρθ, fields.cloud, fields.budget,
+                              grid, closure_fields.Lᵉ, ρe, ρ, ρᵈ, Δt)
+
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     name ∈ keys(fields.presolve) && copy_parent!(fields.presolve[name], ρθ)
     return nothing
 end
 
 # The terms of the stage energy budget, where the subgrid cloud fields store them (`stage_energy_budget`)
-@inline store_stage_energy_budget!(::Nothing, cl, i, j, k, Pᵖ, Bᵖ, given, stage_state, shortfall) = nothing
+@inline store_stage_energy_budget!(::Nothing, cloud, i, j, k, Pᵖ, Bᵖ, given, stage_state, shortfall) = nothing
 
-@inline function store_stage_energy_budget!(budget, cl, i, j, k, Pᵖ, Bᵖ, given, stage_state, shortfall)
+@inline function store_stage_energy_budget!(budget, cloud, i, j, k, Pᵖ, Bᵖ, given, stage_state, shortfall)
     @inbounds begin
         budget.Pᵖ[i, j, k] = Pᵖ
         budget.Bᵖ[i, j, k] = Bᵖ
         budget.given[i, j, k] = given
-        budget.stage_b_θ[i, j, k] = cl.b_θ[i, j, k]
-        budget.stage_b_qᵛ[i, j, k] = cl.b_qᵛ[i, j, k]
-        budget.stage_b_qˡ[i, j, k] = cl.b_qˡ[i, j, k]
-        budget.stage_b_qⁱ[i, j, k] = cl.b_qⁱ[i, j, k]
+        budget.stage_b_θ[i, j, k] = cloud.b_θ[i, j, k]
+        budget.stage_b_qᵛ[i, j, k] = cloud.b_qᵛ[i, j, k]
+        budget.stage_b_qˡ[i, j, k] = cloud.b_qˡ[i, j, k]
+        budget.stage_b_qⁱ[i, j, k] = cloud.b_qⁱ[i, j, k]
         budget.stage_surface[i, j, k] = stage_state
         budget.shortfall[i, j, k] = shortfall
-        budget.combination[i, j, k] = cl.stage_combination[i, j, k]
+        budget.combination[i, j, k] = cloud.stage_combination[i, j, k]
     end
     return nothing
 end
 
-@kernel function _correct_tke_to_solved_conversions!(ρe, cl, budget, grid, closure, s, Kᶜ, Kᵘ, ρu, ρv, momentum⁻, Δt, X)
+@kernel function _correct_tke_to_solved_conversions!(ρe, cloud, budget, grid, closure, state, Kᶜ, Kᵘ, ρu, ρv, momentum⁻, Δt, X)
     i, j, k = @index(Global, NTuple)
-    u = XFaceVelocity(ρu, s.ρᵈ, grid)
-    v = YFaceVelocity(ρv, s.ρᵈ, grid)
-    Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, s, cl, Kᶜ, Kᵘ, (; u, v))
-    Wᵗ = distributed_water_transport_work(latent_stratification(getclosure(i, j, closure).static_stability), cl, i, j, k)
+    u = XFaceVelocity(ρu, state.ρᵈ, grid)
+    v = YFaceVelocity(ρv, state.ρᵈ, grid)
+    Bᵖ, Pᵖ, _ = interior_conversionsᶜᶜᶜ(i, j, k, grid, state, cloud, Kᶜ, Kᵘ, (; u, v))
+    stratification = latent_stratification(getclosure(i, j, closure).static_stability)
+    Wᵗ = distributed_water_transport_work(stratification, cloud, i, j, k)
+    active = !inactive_cell(i, j, k, grid)
+
     @inbounds begin
-        ρᵢ = s.ρ[i, j, k]
-        Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, s, momentum⁻, Δt)
-        B = cl.B[i, j, k]
-        given = cl.P[i, j, k] + max(B, zero(B))
-        stage_state = stage_state_conversion(cl, i, j, k)
+        ρᵢ = state.ρ[i, j, k]
+        Dᵘ = implicit_momentum_dissipationᶜᶜᶜ(i, j, k, grid, state, momentum⁻, Δt)
+        B = cloud.B[i, j, k]
+        given = cloud.P[i, j, k] + max(B, zero(B))
+        stage_state = stage_state_conversion(cloud, i, j, k)
+        solved = with_transport_work(Pᵖ + Dᵘ + Bᵖ, Wᵗ)
         converted = with_transport_work(Pᵖ + Dᵘ + Bᵖ + stage_state, Wᵗ)
-        active = !inactive_cell(i, j, k, grid)
-        net = net_stage_conversion(X, i, j, k, converted, given, with_transport_work(Pᵖ + Dᵘ + Bᵖ, Wᵗ))
+        net = net_stage_conversion(X, i, j, k, converted, given, solved)
+
         # The TKE keeps what it took of the conversions of the start of the stage; the internal energy takes their
         # difference from the conversions of the solves, net - Bⁱ⁻ (which has replaced ωᴮ)
-        unpaid = cl.ωᴮ[i, j, k] - net
-        ρe⁺ = ρe[i, j, k] + cl.stage_combination[i, j, k] * active
+        unpaid = cloud.ωᴮ[i, j, k] - net
+        ρe⁺ = ρe[i, j, k] + cloud.stage_combination[i, j, k] * active
         ρe⁺′ = ifelse(ρe⁺ < 0, min(ρe[i, j, k], zero(ρe⁺)), ρe⁺)
         shortfall = ρe⁺′ - ρe⁺ + Δt * ρᵢ * unpaid * active # energy the TKE did not pay
         ρe[i, j, k] = ρe⁺′
-        store_stage_energy_budget!(budget, cl, i, j, k, Pᵖ + Dᵘ, Bᵖ, given, stage_state, shortfall)
+        store_stage_energy_budget!(budget, cloud, i, j, k, Pᵖ + Dᵘ, Bᵖ, given, stage_state, shortfall)
+
         # The shortfall is an energy per volume; the potential temperature density is per ρᵈ
         # It waits in `stage_combination`, which is used up here: ρθ is read above and below by this kernel
-        cl.stage_combination[i, j, k] = - shortfall * (s.ρᵈ[i, j, k] / ρᵢ) / cl.ĉᵖΠ[i, j, k] * active
+        cloud.stage_combination[i, j, k] = - shortfall * (state.ρᵈ[i, j, k] / ρᵢ) / cloud.ĉᵖΠ[i, j, k] * active
     end
 end
 
-@kernel function _apply_after_solves_heating!(ρθ, cl)
+@kernel function _apply_after_solves_heating!(ρθ, cloud)
     i, j, k = @index(Global, NTuple)
-    @inbounds ρθ[i, j, k] += cl.stage_combination[i, j, k]
+    @inbounds ρθ[i, j, k] += cloud.stage_combination[i, j, k]
 end
 
 # The vertical transport of the distributed water qʷ = qᵛ + qᶜˡ by a stratification that transports it itself, in
@@ -652,42 +703,48 @@ transport_distributed_water!(stratification, closure_fields, closure, model, Δt
 @inline time_step_value(Δt) = @inbounds Δt[1, 1, 1]
 
 # The work of that transport beyond the work of the downgradient fluxes of the solved state, in a cell
-@inline distributed_water_transport_work(stratification, cl, i, j, k) = nothing
+@inline distributed_water_transport_work(stratification, cloud, i, j, k) = nothing
 
 @inline with_transport_work(conversion, ::Nothing) = conversion
 @inline with_transport_work(conversion, work) = conversion + work
 
 function AtmosphereModels.closure_after_implicit_solves!(closure_fields::AppliedFluxClosureFields,
-                                                          closure::FlavorOfTKEClosure, model, Δt, scratch)
-    transport_distributed_water!(latent_stratification(closure_static_stability(closure)), closure_fields, closure, model, Δt)
+                                                         closure::FlavorOfTKEClosure, model, Δt, scratch)
+    stratification = latent_stratification(closure_static_stability(closure))
+    transport_distributed_water!(stratification, closure_fields, closure, model, Δt)
     closure isa VerticallyImplicitTKEClosure || return nothing
+
     grid = model.grid
-    cl = closure_fields.subgrid_cloud.cloud
-    s = applied_flux_state(model)
-    fill_halo_regions!((model.momentum.ρu, model.momentum.ρv), boundary_condition_args(model)...)
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_applied_stratification!, cl, grid, s)
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, model.tracers[TKE_NAME], cl,
-                              closure_fields.subgrid_cloud.budget, grid, closure, s,
-                              closure_fields.Kᶜ, closure_fields.Kᵘ, model.momentum.ρu, model.momentum.ρv,
-                              (scratch.ρu, scratch.ρv), Δt, recombined_stage_exchange(closure_fields.subgrid_cloud.stages))
-    @apply_regionally launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, s.ρθ, cl)
+    (; cloud, budget, stages) = closure_fields.subgrid_cloud
+    state = applied_flux_state(model)
+    ρu, ρv = model.momentum.ρu, model.momentum.ρv
+    ρe = model.tracers[TKE_NAME]
+    momentum⁻ = (scratch.ρu, scratch.ρv)
+
+    fill_halo_regions!((ρu, ρv), boundary_condition_args(model)...)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _store_applied_stratification!, cloud, grid, state)
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _correct_tke_to_solved_conversions!, ρe, cloud, budget, grid,
+                              closure, state, closure_fields.Kᶜ, closure_fields.Kᵘ, ρu, ρv, momentum⁻, Δt,
+                              recombined_stage_exchange(stages))
+    @apply_regionally launch!(grid.architecture, grid, :xyz, _apply_after_solves_heating!, state.ρθ, cloud)
+
     return nothing
 end
 
 @kernel function _add_dissipative_heating!(Gρθ, grid, closure_fields, ρe, ρ, ρᵈ)
     i, j, k = @index(Global, NTuple)
-    cl = closure_fields.subgrid_cloud.cloud
+    cloud = closure_fields.subgrid_cloud.cloud
     @inbounds begin
         ρᵢ = ρ[i, j, k]
         e = ρe[i, j, k] / ρᵢ
-        ε = (-closure_fields.Lᵉ[i, j, k] - cl.ωᴮ[i, j, k]) * e
-        Gρθ[i, j, k] += ρᵈ[i, j, k] * ε / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
+        ε = (-closure_fields.Lᵉ[i, j, k] - cloud.ωᴮ[i, j, k]) * e
+        Gρθ[i, j, k] += ρᵈ[i, j, k] * ε / cloud.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
     end
 end
 
 add_dissipative_heating!(Gⁿ, fields, closure_fields, closure, model) = nothing
 
-function add_dissipative_heating!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields,
+function add_dissipative_heating!(Gⁿ, fields::AppliedFluxCloudFields, closure_fields,
                                   closure::FlavorOfTKEClosure{<:ExplicitTimeDiscretization}, model)
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
@@ -698,17 +755,17 @@ end
 
 add_shear_production_heating!(Gⁿ, stability_functions, fields, closure_fields, closure, model) = nothing
 
-@kernel function _add_shear_production_heating!(Gρθ, grid, closure, cl, ρ)
+@kernel function _add_shear_production_heating!(Gρθ, grid, closure, cloud, ρ)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     ℂᴾ = shear_production_fraction(closure_ij.stability_functions)
-    @inbounds Gρθ[i, j, k] += ρ[i, j, k] * (1 - ℂᴾ) * cl.P[i, j, k] / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
+    @inbounds Gρθ[i, j, k] += ρ[i, j, k] * (1 - ℂᴾ) * cloud.P[i, j, k] / cloud.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
 end
 
 # For stability functions whose TKE keeps only a part ℂᴾ of the shear production
 launch_shear_production_heating!(Gⁿ, fields, closure, model) = nothing
 
-function launch_shear_production_heating!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, model)
+function launch_shear_production_heating!(Gⁿ, fields::AppliedFluxCloudFields, closure, model)
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
     launch!(grid.architecture, grid, :xyz, _add_shear_production_heating!, Gⁿ[name], grid, closure, fields.cloud,
@@ -716,66 +773,72 @@ function launch_shear_production_heating!(Gⁿ, fields::SubgridCloudFields{<:App
     return nothing
 end
 
-@inline function distributed_condensateᶜᶜᶜ(i, j, k, grid, s)
+@inline function distributed_condensateᶜᶜᶜ(i, j, k, grid, state)
     @inbounds begin
-        ρ = s.ρ[i, j, k]
-        qᵛᵉ = s.ρqᵛᵉ[i, j, k] / ρ
+        ρ = state.ρ[i, j, k]
+        qᵛᵉ = state.ρqᵛᵉ[i, j, k] / ρ
     end
-    q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
-    condensate = distributed_condensate(s.microphysics, s.microphysical_fields)
+    q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, qᵛᵉ, state.microphysical_fields)
+    condensate = distributed_condensate(state.microphysics, state.microphysical_fields)
     return sum(distributed_condensate_fractions(condensate, i, j, k, ρ, q))
 end
 
-@inline function cell_saturation_linearization(thermodynamics, i, j, k, grid, s, θʷ)
+@inline function cell_saturation_linearization(thermodynamics, i, j, k, grid, state, θʷ)
     @inbounds begin
-        ρ = s.ρ[i, j, k]
-        T = s.T[i, j, k]
-        p = s.p[i, j, k]
-        qᵛᵉ = s.ρqᵛᵉ[i, j, k] / ρ
+        ρ = state.ρ[i, j, k]
+        T = state.T[i, j, k]
+        p = state.p[i, j, k]
+        qᵛᵉ = state.ρqᵛᵉ[i, j, k] / ρ
     end
-    q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
-    return saturation_linearization(thermodynamics, T, p, q, θʷ, s.exner_exponent, s.standard_pressure)
+    q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, qᵛᵉ, state.microphysical_fields)
+    return saturation_linearization(thermodynamics, T, p, q, θʷ, state.exner_exponent, state.standard_pressure)
 end
 
 @inline function saturation_linearization(thermodynamics, T, p, q, θʷ, exner_exponent_formulation, pˢᵗ)
     constants = thermodynamics.constants
     equilibrium = thermodynamics.phase_equilibrium
+
     Rᵈ = dry_air_gas_constant(constants)
     Rᵛ = vapor_gas_constant(constants)
     cᵖᵈ = constants.dry_air.heat_capacity
     cᵖᵛ = constants.vapor.heat_capacity
+
     Rᵐ = mixture_gas_constant(q, constants)
     cᵖᵐ = mixture_heat_capacity(q, constants)
     ĉᵖ = vapor_equivalent_heat_capacity(q, constants)
     R̂ = vapor_equivalent_gas_constant(q, constants)
+
     κ = exner_exponent(exner_exponent_formulation, q, constants)
     κ′ = exner_exponent_moisture_derivative(exner_exponent_formulation, R̂, ĉᵖ, Rᵈ, Rᵛ, cᵖᵈ, cᵖᵛ)
     ln_p = log(p / pˢᵗ)
     Π = (p / pˢᵗ)^κ
 
     qᵛ⁺ = saturation_specific_humidity(T, p / (Rᵐ * T), constants, saturation_surface(equilibrium, T))
-    ℒ, log_slope = condensate_latent_heat_and_log_slope(equilibrium, constants, T)
-    ∂qᵛ⁺∂T = qᵛ⁺ * log_slope
+    ℒ, dln_pᵛ⁺_dT = condensate_latent_heat_and_log_slope(equilibrium, constants, T)
+    ∂qᵛ⁺∂T = qᵛ⁺ * dln_pᵛ⁺_dT
+
     B = θʷ * Π * ((cᵖᵛ - cᵖᵈ) + ĉᵖ * ln_p * κ′) - (cᵖᵛ - cᵖᵈ) * T
-    D = isobaric_saturation_adjustment_factor(qᵛ⁺, ℒ, log_slope, q, constants)
+    D = isobaric_saturation_adjustment_factor(qᵛ⁺, ℒ, dln_pᵛ⁺_dT, q, constants)
     v_q = 1 - qᵛ⁺ * (Rᵛ - Rᵈ) / Rᵐ - ∂qᵛ⁺∂T * B / cᵖᵐ
     v_θ = ∂qᵛ⁺∂T * ĉᵖ * Π / cᵖᵐ
+
     return (; qᵛ⁺, v_q, v_θ, D)
 end
 
-@inline function saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θʷ)
-    lin = cell_saturation_linearization(thermodynamics, i, j, k, grid, s, θʷ)
-    return lin.v_q / lin.D, lin.v_θ / lin.D
+@inline function saturated_condensate_coefficients(thermodynamics, i, j, k, grid, state, θʷ)
+    (; v_q, v_θ, D) = cell_saturation_linearization(thermodynamics, i, j, k, grid, state, θʷ)
+    return v_q / D, v_θ / D
 end
 
-@inline function cell_phase_relaxation_rates(i, j, k, grid, s)
+@inline function cell_phase_relaxation_rates(i, j, k, grid, state)
     @inbounds begin
-        ρ = s.ρ[i, j, k]
-        qᵛᵉ = s.qᵛᵉ[i, j, k]
+        ρ = state.ρ[i, j, k]
+        qᵛᵉ = state.qᵛᵉ[i, j, k]
     end
-    q = grid_moisture_fractions(i, j, k, grid, s.microphysics, ρ, qᵛᵉ, s.microphysical_fields)
-    𝒰 = AtmosphereModels.diagnose_thermodynamic_state(i, j, k, grid, s.formulation, s.dynamics, q)
-    return AtmosphereModels.phase_relaxation_rates(i, j, k, grid, s.microphysics, s.microphysical_fields, 𝒰, s.constants)
+    q = grid_moisture_fractions(i, j, k, grid, state.microphysics, ρ, qᵛᵉ, state.microphysical_fields)
+    𝒰 = AtmosphereModels.diagnose_thermodynamic_state(i, j, k, grid, state.formulation, state.dynamics, q)
+    return AtmosphereModels.phase_relaxation_rates(i, j, k, grid, state.microphysics, state.microphysical_fields, 𝒰,
+                                                   state.constants)
 end
 
 #####
@@ -786,54 +849,62 @@ end
 # water, which do not change within one evaluation of the closure fields. They are stored at the centers at the start
 # of the evaluation, over the columns the evaluation reaches, and every pass of the latent correction and of the
 # moments outside the distribution reads them.
-@kernel function _store_cell_saturation_thermodynamics!(cl, grid, s)
+@kernel function _store_cell_saturation_thermodynamics!(cloud, grid, state)
     i, j, k = @index(Global, NTuple)
-    θʷ, qʷ, thermodynamics = distributed_water(s, grid)
+    θʷ, qʷ, thermodynamics = distributed_water(state, grid)
     θ = @inbounds θʷ[i, j, k]
-    c_q, c_θ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, s, θ)
+    c_q, c_θ = saturated_condensate_coefficients(thermodynamics, i, j, k, grid, state, θ)
+
     @inbounds begin
-        cl.cell_c_q[i, j, k] = c_q
-        cl.cell_c_θ[i, j, k] = c_θ
+        cloud.cell_c_q[i, j, k] = c_q
+        cloud.cell_c_θ[i, j, k] = c_θ
     end
-    store_water!(cl.stored_water, i, j, k, θ, qʷ)
-    store_phase_relaxation!(Val(reads_phase_relaxation_rates(s.microphysics)), cl, i, j, k, grid, s, thermodynamics, θ)
+
+    store_water!(cloud.stored_water, i, j, k, θ, qʷ)
+    store_phase_relaxation!(Val(reads_phase_relaxation_rates(state.microphysics)), cloud, i, j, k, grid, state,
+                            thermodynamics, θ)
 end
 
 @inline store_phase_relaxation!(::Val{false}, args...) = nothing
 
-@inline function store_phase_relaxation!(::Val{true}, cl, i, j, k, grid, s, thermodynamics, θ)
-    store_ice_saturation_linearization!(cl.cell_Dⁱ, cl, i, j, k, grid, s, thermodynamics, θ)
-    store_phase_relaxation_rates!(AtmosphereModels.uniform_phase_relaxation_rates(grid, s.microphysics), cl, i, j, k, grid, s)
+@inline function store_phase_relaxation!(::Val{true}, cloud, i, j, k, grid, state, thermodynamics, θ)
+    store_ice_saturation_linearization!(cloud.cell_Dⁱ, cloud, i, j, k, grid, state, thermodynamics, θ)
+    uniform_rates = AtmosphereModels.uniform_phase_relaxation_rates(grid, state.microphysics)
+    store_phase_relaxation_rates!(uniform_rates, cloud, i, j, k, grid, state)
     return nothing
 end
 
 @inline store_ice_saturation_linearization!(::OneField, args...) = nothing # without ice
 
-@inline function store_ice_saturation_linearization!(cell_Dⁱ, cl, i, j, k, grid, s, thermodynamics, θ)
-    linⁱ = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, s, θ)
+@inline function store_ice_saturation_linearization!(cell_Dⁱ, cloud, i, j, k, grid, state, thermodynamics, θ)
+    (; v_q, v_θ, D) = cell_saturation_linearization(ice_saturation_thermodynamics(thermodynamics), i, j, k, grid, state, θ)
+
     @inbounds begin
-        cl.cell_vⁱ_q[i, j, k] = linⁱ.v_q
-        cl.cell_vⁱ_θ[i, j, k] = linⁱ.v_θ
-        cell_Dⁱ[i, j, k] = linⁱ.D
+        cloud.cell_vⁱ_q[i, j, k] = v_q
+        cloud.cell_vⁱ_θ[i, j, k] = v_θ
+        cell_Dⁱ[i, j, k] = D
     end
+
     return nothing
 end
 
 @inline store_phase_relaxation_rates!(uniform_rates, args...) = nothing
 
-@inline function store_phase_relaxation_rates!(::Nothing, cl, i, j, k, grid, s)
-    ω = cell_phase_relaxation_rates(i, j, k, grid, s)
+@inline function store_phase_relaxation_rates!(::Nothing, cloud, i, j, k, grid, state)
+    (; ωˡ, ωᵈⁱ, ωʷⁱ) = cell_phase_relaxation_rates(i, j, k, grid, state)
+
     @inbounds begin
-        cl.cell_ωˡ[i, j, k] = ω.ωˡ
-        cl.cell_ωᵈⁱ[i, j, k] = ω.ωᵈⁱ
-        cl.cell_ωʷⁱ[i, j, k] = ω.ωʷⁱ
+        cloud.cell_ωˡ[i, j, k] = ωˡ
+        cloud.cell_ωᵈⁱ[i, j, k] = ωᵈⁱ
+        cloud.cell_ωʷⁱ[i, j, k] = ωʷⁱ
     end
+
     return nothing
 end
 
 store_cell_saturation_thermodynamics!(fields, model, parameters) = nothing
 
-function store_cell_saturation_thermodynamics!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, model, parameters)
+function store_cell_saturation_thermodynamics!(fields::AppliedFluxCloudFields, model, parameters)
     grid = model.grid
     launch!(grid.architecture, grid, parameters, _store_cell_saturation_thermodynamics!, fields.cloud, grid,
             applied_flux_state(model))
@@ -841,26 +912,29 @@ function store_cell_saturation_thermodynamics!(fields::SubgridCloudFields{<:Appl
 end
 
 # Reuse the saturation derivatives evaluated when computing the subgrid distribution.
-@inline stored_saturated_condensate_coefficients(cl, i, j, k) = @inbounds (cl.cell_c_q[i, j, k], cl.cell_c_θ[i, j, k])
+@inline stored_saturated_condensate_coefficients(cloud, i, j, k) =
+    @inbounds (cloud.cell_c_q[i, j, k], cloud.cell_c_θ[i, j, k])
 
 # Those over ice, which an instantaneous phase relaxation does not read
-@inline stored_ice_saturated_condensate_coefficients(::Val{true}, cl, i, j, k) = (zero(eltype(cl.cell_c_q)), zero(eltype(cl.cell_c_q)))
+@inline stored_ice_saturated_condensate_coefficients(::Val{true}, cloud, i, j, k) =
+    (zero(eltype(cloud.cell_c_q)), zero(eltype(cloud.cell_c_q)))
 
-@inline function stored_ice_saturated_condensate_coefficients(::Val{false}, cl, i, j, k)
-    @inbounds Dⁱ = cl.cell_Dⁱ[i, j, k]
-    return @inbounds (cl.cell_vⁱ_q[i, j, k] / Dⁱ, cl.cell_vⁱ_θ[i, j, k] / Dⁱ)
+@inline function stored_ice_saturated_condensate_coefficients(::Val{false}, cloud, i, j, k)
+    @inbounds Dⁱ = cloud.cell_Dⁱ[i, j, k]
+    return @inbounds (cloud.cell_vⁱ_q[i, j, k] / Dⁱ, cloud.cell_vⁱ_θ[i, j, k] / Dⁱ)
 end
 
 # The vapor excess coefficients over ice `(vⁱ_q, vⁱ_θ)` of a cell (`cell_saturation_linearization`), stored
-@inline stored_ice_vapor_excess_coefficients(cl, i, j, k) = @inbounds (cl.cell_vⁱ_q[i, j, k], cl.cell_vⁱ_θ[i, j, k])
+@inline stored_ice_vapor_excess_coefficients(cloud, i, j, k) = @inbounds (cloud.cell_vⁱ_q[i, j, k], cloud.cell_vⁱ_θ[i, j, k])
 
 # The phase relaxation rates `(; ωˡ, ωᵈⁱ, ωʷⁱ)` of a cell (`cell_phase_relaxation_rates`), stored unless they are uniform
-@inline stored_phase_relaxation_rates(cl, i, j, k, grid, s) =
-    stored_phase_relaxation_rates(AtmosphereModels.uniform_phase_relaxation_rates(grid, s.microphysics), cl, i, j, k)
-@inline stored_phase_relaxation_rates(uniform_rates, cl, i, j, k) = uniform_rates
-@inline stored_phase_relaxation_rates(::Nothing, cl, i, j, k) =
-    @inbounds (; ωˡ = cl.cell_ωˡ[i, j, k], ωᵈⁱ = cl.cell_ωᵈⁱ[i, j, k], ωʷⁱ = cl.cell_ωʷⁱ[i, j, k])
+@inline stored_phase_relaxation_rates(cloud, i, j, k, grid, state) =
+    stored_phase_relaxation_rates(AtmosphereModels.uniform_phase_relaxation_rates(grid, state.microphysics), cloud, i, j, k)
+@inline stored_phase_relaxation_rates(uniform_rates, cloud, i, j, k) = uniform_rates
+@inline stored_phase_relaxation_rates(::Nothing, cloud, i, j, k) =
+    @inbounds (; ωˡ = cloud.cell_ωˡ[i, j, k], ωᵈⁱ = cloud.cell_ωᵈⁱ[i, j, k], ωʷⁱ = cloud.cell_ωʷⁱ[i, j, k])
 
+# The fraction 1 - (1 - exp(-x)) / x, with its series 1/2 x - 1/6 x² + 1/24 x³ for small x
 @inline function condensing_fraction(x)
     FT = typeof(x)
     small = x < convert(FT, 1e-3)
@@ -868,29 +942,34 @@ end
     return ifelse(small, x * (1 / convert(FT, 2) - x * (1 / convert(FT, 6) - x / 24)), 1 + expm1(-xˢ) / xˢ)
 end
 
-@inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s) = (one(tₑ), zero(tₑ), zero(tₑ))
+@inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, state) = (one(tₑ), zero(tₑ), zero(tₑ))
 
-# The rates of the cells of face k computed from the state, or read from the subgrid cloud fields `cl` that store them
-@inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s) =
-    saturated_response_shares(tₑ, aʷ, cell_phase_relaxation_rates(i, j, k, grid, s), cell_phase_relaxation_rates(i, j, k-1, grid, s))
-@inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, s, cl) = (one(tₑ), zero(tₑ), zero(tₑ))
-@inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, s, cl) =
-    saturated_response_shares(tₑ, aʷ, stored_phase_relaxation_rates(cl, i, j, k, grid, s),
-                              stored_phase_relaxation_rates(cl, i, j, k-1, grid, s))
+# The rates of the cells of face k computed from the state, or read from the subgrid cloud fields `cloud` that store them
+@inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, state) =
+    saturated_response_shares(tₑ, aʷ, cell_phase_relaxation_rates(i, j, k, grid, state),
+                              cell_phase_relaxation_rates(i, j, k-1, grid, state))
+@inline saturated_response_sharesᶜᶜᶠ(::Val{true}, tₑ, aʷ, i, j, k, grid, state, cloud) = (one(tₑ), zero(tₑ), zero(tₑ))
+@inline saturated_response_sharesᶜᶜᶠ(::Val{false}, tₑ, aʷ, i, j, k, grid, state, cloud) =
+    saturated_response_shares(tₑ, aʷ, stored_phase_relaxation_rates(cloud, i, j, k, grid, state),
+                              stored_phase_relaxation_rates(cloud, i, j, k-1, grid, state))
 
 @inline function saturated_response_shares(tₑ, aʷ, above, below)
     ωˡ = (above.ωˡ + below.ωˡ) / 2
-    ωⁱ = (above.ωᵈⁱ + below.ωᵈⁱ) / 2
+    ωᵈⁱ = (above.ωᵈⁱ + below.ωᵈⁱ) / 2
     ωʷⁱ = (above.ωʷⁱ + below.ωʷⁱ) / 2
-    ω⁺ = ωˡ + ωⁱ + ωʷⁱ
-    ω⁻ = ωⁱ + ωʷⁱ
-    FT = typeof(ω⁺)
+
+    # The rates in the saturated part of the cell, and in the rest of it
+    ω⁺ = ωˡ + ωᵈⁱ + ωʷⁱ
+    ω⁻ = ωᵈⁱ + ωʷⁱ
     η⁺ = condensing_fraction(tₑ * ω⁺)
     η⁻ = condensing_fraction(tₑ * ω⁻)
+
+    FT = typeof(ω⁺)
     share(ω, total, fallback) = ifelse(total > 0, ω / ifelse(total > 0, total, one(FT)), fallback)
     η = share(ωˡ, ω⁺, one(FT)) * η⁺
-    ηⁱ = aʷ * share(ωⁱ, ω⁺, zero(FT)) * η⁺ + (1 - aʷ) * share(ωⁱ, ω⁻, zero(FT)) * η⁻
+    ηⁱ = aʷ * share(ωᵈⁱ, ω⁺, zero(FT)) * η⁺ + (1 - aʷ) * share(ωᵈⁱ, ω⁻, zero(FT)) * η⁻
     ηʷⁱ = aʷ * share(ωʷⁱ, ω⁺, zero(FT)) * η⁺ + (1 - aʷ) * share(ωʷⁱ, ω⁻, zero(FT)) * η⁻
+
     return η, ηⁱ, ηʷⁱ
 end
 
@@ -901,7 +980,7 @@ end
 end
 
 # The water that caps the excess of the segment between two components: their mean water. The excess of a parcel is
-# at most its water (qᵛ⁺ ≥ 0), so the condensate is the excess clamped to [0, q]: none without water (2026-12-18)
+# at most its water (qᵛ⁺ ≥ 0), so the condensate is the excess clamped to [0, q]: none without water
 @inline component_water_cap(qᵗ₁, qᵗ₂) = max((qᵗ₁ + qᵗ₂) / 2, zero(qᵗ₁))
 
 # The mean of the derivative of the capped condensate, Φ(μ / σ) - Φ((μ - q) / σ) ∈ [0, 1], between the two means
@@ -927,8 +1006,8 @@ end
 @inline component_saturated_fraction(μ, σ) = erfc(-standard_score(μ, zero(μ), σ) / sqrt(2 * one(μ))) / 2
 
 # The condensate flux fraction aʷ of face k, the mean of those of its two cells, which the distribution stores
-@inline face_condensate_flux_fraction(stratification, i, j, k, cl) =
-    @inbounds (cl.aʷᶜ[i, j, k] + cl.aʷᶜ[i, j, k-1]) / 2
+@inline face_condensate_flux_fraction(stratification, i, j, k, cloud) =
+    @inbounds (cloud.aʷᶜ[i, j, k] + cloud.aʷᶜ[i, j, k-1]) / 2
 
 @inline function face_eddy_time(i, j, k, grid, closure_ij, closure_fields, velocities, e)
     ℓ = @inbounds closure_fields.ℓᵐ[i, j, k]
@@ -937,124 +1016,133 @@ end
     return ℓ / (𝕊ᴰ * u)
 end
 
-@inline function latent_correctionᶜᶜᶠ(stratification, i, j, k, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics, cl,
-                                      aʷ)
-    instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(s.microphysics))
+@inline function latent_correctionᶜᶜᶠ(stratification, i, j, k, grid, closure_ij, closure_fields, velocities, state, qʷ, θʷ, e,
+                                      thermodynamics, cloud, aʷ)
+    instantaneous = Val(AtmosphereModels.instantaneous_phase_relaxation(state.microphysics))
+
+    # The gradients of the condensate of saturated water over liquid and over ice, ∂z_s = c_q ∂z qʷ - c_θ ∂z θʷ
+    c_q⁺, c_θ⁺ = stored_saturated_condensate_coefficients(cloud, i, j, k)
+    c_q⁻, c_θ⁻ = stored_saturated_condensate_coefficients(cloud, i, j, k-1)
+    c_qⁱ⁺, c_θⁱ⁺ = stored_ice_saturated_condensate_coefficients(instantaneous, cloud, i, j, k)
+    c_qⁱ⁻, c_θⁱ⁻ = stored_ice_saturated_condensate_coefficients(instantaneous, cloud, i, j, k-1)
+    c_q = (c_q⁺ + c_q⁻) / 2
+    c_θ = (c_θ⁺ + c_θ⁻) / 2
+    c_qⁱ = (c_qⁱ⁺ + c_qⁱ⁻) / 2
+    c_θⁱ = (c_θⁱ⁺ + c_θⁱ⁻) / 2
+
+    Δz = Δzᶜᶜᶠ(i, j, k, grid)
+    Δqʷ = @inbounds qʷ[i, j, k] - qʷ[i, j, k-1]
+    Δθʷ = @inbounds θʷ[i, j, k] - θʷ[i, j, k-1]
+    ∂z_s = (c_q * Δqʷ - c_θ * Δθʷ) / Δz
+    ∂z_sⁱ = (c_qⁱ * Δqʷ - c_θⁱ * Δθʷ) / Δz
+
+    Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, k, grid, state) - distributed_condensateᶜᶜᶜ(i, j, k-1, grid, state)
+    ∂z_qᶜ = Δqᶜ / Δz
+
+    # The buoyancy of condensate, ice and liquid less that of the vapor they form from
+    bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cloud, state)
     @inbounds begin
-        θ⁺ = θʷ[i, j, k]
-        θ⁻ = θʷ[i, j, k-1]
-        qʷ⁺ = qʷ[i, j, k]
-        qʷ⁻ = qʷ[i, j, k-1]
-        Δz = Δzᶜᶜᶠ(i, j, k, grid)
-        c_q⁺, c_θ⁺ = stored_saturated_condensate_coefficients(cl, i, j, k)
-        c_q⁻, c_θ⁻ = stored_saturated_condensate_coefficients(cl, i, j, k-1)
-        c_qⁱ⁺, c_θⁱ⁺ = stored_ice_saturated_condensate_coefficients(instantaneous, cl, i, j, k)
-        c_qⁱ⁻, c_θⁱ⁻ = stored_ice_saturated_condensate_coefficients(instantaneous, cl, i, j, k-1)
-        c_q = (c_q⁺ + c_q⁻) / 2
-        c_θ = (c_θ⁺ + c_θ⁻) / 2
-        c_qⁱ = (c_qⁱ⁺ + c_qⁱ⁻) / 2
-        c_θⁱ = (c_θⁱ⁺ + c_θⁱ⁻) / 2
-        ∂z_s = (c_q * (qʷ⁺ - qʷ⁻) - c_θ * (θ⁺ - θ⁻)) / Δz
-        ∂z_sⁱ = (c_qⁱ * (qʷ⁺ - qʷ⁻) - c_θⁱ * (θ⁺ - θ⁻)) / Δz
-        Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, k, grid, s) - distributed_condensateᶜᶜᶜ(i, j, k-1, grid, s)
-        ∂z_qᶜ = Δqᶜ / Δz
-        bᵛ = cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]
-        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl, s)
-        bⁱᵛ = (cl.b_qⁱ[i, j, k] + cl.b_qⁱ[i, j, k-1] - bᵛ) / 2
-        bˡᵛ = (cl.b_qˡ[i, j, k] + cl.b_qˡ[i, j, k-1] - bᵛ) / 2
+        bᵛ = cloud.b_qᵛ[i, j, k] + cloud.b_qᵛ[i, j, k-1]
+        bⁱᵛ = (cloud.b_qⁱ[i, j, k] + cloud.b_qⁱ[i, j, k-1] - bᵛ) / 2
+        bˡᵛ = (cloud.b_qˡ[i, j, k] + cloud.b_qˡ[i, j, k-1] - bᵛ) / 2
     end
+
     tₑ = face_eddy_time(i, j, k, grid, closure_ij, closure_fields, velocities, e)
-    η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, s, cl)
+    η, ηⁱ, ηʷⁱ = saturated_response_sharesᶜᶜᶠ(instantaneous, tₑ, aʷ, i, j, k, grid, state, cloud)
     ΔN²ᴸ = η * bᶜᵛ * (∂z_qᶜ - aʷ * ∂z_s) - ηⁱ * bⁱᵛ * ∂z_sⁱ - ηʷⁱ * bˡᵛ * ∂z_s
+
     return (; ΔN²ᴸ)
 end
 
-@inline function store_latent_correction!(stratification, cl, i, j, k, interior, aʷ, L)
-    FT = typeof(L.ΔN²ᴸ)
-    @inbounds begin
-        cl.ΔN²ᴸ[i, j, k] = ifelse(interior, L.ΔN²ᴸ, zero(FT))
-    end
+@inline function store_latent_correction!(stratification, cloud, i, j, k, interior, aʷ, L)
+    @inbounds cloud.ΔN²ᴸ[i, j, k] = ifelse(interior, L.ΔN²ᴸ, zero(L.ΔN²ᴸ))
     return nothing
 end
 
 # The latent correction of the faces from the stored components of the distribution, at the static stability and the
 # mixing length the closure fields hold
-@kernel function _compute_latent_correction!(grid, closure, closure_fields, velocities, s, e)
+@kernel function _compute_latent_correction!(grid, closure, closure_fields, velocities, state, e)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
-    cl = closure_fields.subgrid_cloud.cloud
-    θʷ, qʷ, thermodynamics = distributed_water(s, grid)
-    kₛ = max(k, 2)
+    cloud = closure_fields.subgrid_cloud.cloud
+    θʷ, qʷ, thermodynamics = distributed_water(state, grid)
     stratification = latent_stratification(closure_ij.static_stability)
-    aʷ = face_condensate_flux_fraction(stratification, i, j, kₛ, cl)
-    L = latent_correctionᶜᶜᶠ(stratification, i, j, kₛ, grid, closure_ij, closure_fields, velocities, s, qʷ, θʷ, e, thermodynamics,
-                             cl, aʷ)
-    store_latent_correction!(stratification, cl, i, j, k, k > 1, aʷ, L)
+
+    kₛ = max(k, 2)
+    aʷ = face_condensate_flux_fraction(stratification, i, j, kₛ, cloud)
+    L = latent_correctionᶜᶜᶠ(stratification, i, j, kₛ, grid, closure_ij, closure_fields, velocities, state, qʷ, θʷ, e,
+                             thermodynamics, cloud, aʷ)
+
+    store_latent_correction!(stratification, cloud, i, j, k, k > 1, aʷ, L)
 end
 
 # The buoyancy derivative of the distributed condensate of a cell, liquid and ice at the temperature of the cell
-@inline function condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cl, s)
-    λ, _ = condensate_liquid_fraction(s.phase_equilibrium, @inbounds(s.T[i, j, k]))
-    return @inbounds λ * cl.b_qˡ[i, j, k] + (1 - λ) * cl.b_qⁱ[i, j, k]
+@inline function condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cloud, state)
+    λ, _ = condensate_liquid_fraction(state.phase_equilibrium, @inbounds(state.T[i, j, k]))
+    return @inbounds λ * cloud.b_qˡ[i, j, k] + (1 - λ) * cloud.b_qⁱ[i, j, k]
 end
 
-@inline function condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cl, s)
-    bᵛ = @inbounds cl.b_qᵛ[i, j, k] + cl.b_qᵛ[i, j, k-1]
-    return (condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cl, s) + condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k-1, cl, s) - bᵛ) / 2
+@inline function condensate_buoyancy_derivativeᶜᶜᶠ(i, j, k, cloud, state)
+    bᵛ = @inbounds cloud.b_qᵛ[i, j, k] + cloud.b_qᵛ[i, j, k-1]
+    return (condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k, cloud, state) + condensate_buoyancy_derivativeᶜᶜᶜ(i, j, k-1, cloud, state) - bᵛ) / 2
 end
 
 # The static stability of the mixing length from that of the applied fluxes, N², for the stratification of the latent
 # correction: N² itself unless the stratification gives the mixing length its own
-@inline condensate_flux_length_stratification(stratification, N², cl, i, j, k) = N²
+@inline condensate_flux_length_stratification(stratification, N², cloud, i, j, k) = N²
 
 # The static stability of the applied fluxes with their latent correction, and that of the mixing length
-@kernel function _latent_corrected_stability!(N², N²ℓ, grid, closure, cl, s)
+@kernel function _latent_corrected_stability!(N², N²ℓ, grid, closure, cloud, state)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
+    stratification = closure_ij.static_stability.fraction.stratification
     kₛ = max(k, 2)
+
     @inbounds begin
-        N²ᵇ = applied_stratificationᶜᶜᶠ(i, j, kₛ, grid, s, cl)
-        N²ᵉ = N²ᵇ - cl.ΔN²ᴸ[i, j, kₛ]
         N²⁰ = N²[i, j, k]
-        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, kₛ, cl, s)
-        Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, kₛ, grid, s) - distributed_condensateᶜᶜᶜ(i, j, kₛ-1, grid, s)
-        stratification = closure_ij.static_stability.fraction.stratification
-        N²⁺ = condensate_flux_stratification(stratification, N²ᵉ, N²ᵇ, bᶜᵛ,
-                                             cl.qˡ[i, j, kₛ] - cl.qˡ[i, j, kₛ-1], Δqᶜ, Δzᶜᶜᶠ(i, j, kₛ, grid), N²⁰)
-        N²ℓ⁺ = condensate_flux_length_stratification(stratification, N²⁺, cl, i, j, kₛ)
+        N²ᵇ = applied_stratificationᶜᶜᶠ(i, j, kₛ, grid, state, cloud)
+        N²ᵉ = N²ᵇ - cloud.ΔN²ᴸ[i, j, kₛ]
+
+        Δz = Δzᶜᶜᶠ(i, j, kₛ, grid)
+        Δqˡ = cloud.qˡ[i, j, kₛ] - cloud.qˡ[i, j, kₛ-1]
+        Δqᶜ = distributed_condensateᶜᶜᶜ(i, j, kₛ, grid, state) - distributed_condensateᶜᶜᶜ(i, j, kₛ-1, grid, state)
+        bᶜᵛ = condensate_buoyancy_derivativeᶜᶜᶠ(i, j, kₛ, cloud, state)
+        N²⁺ = condensate_flux_stratification(stratification, N²ᵉ, N²ᵇ, bᶜᵛ, Δqˡ, Δqᶜ, Δz, N²⁰)
+        N²ℓ⁺ = condensate_flux_length_stratification(stratification, N²⁺, cloud, i, j, kₛ)
+
         N²[i, j, k] = ifelse(k > 1, N²⁺, N²⁰)
         N²ℓ[i, j, k] = ifelse(k > 1, N²ℓ⁺, N²⁰)
     end
 end
 
-function compute_latent_correction!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
-                                    parameters)
+function compute_latent_correction!(fields::AppliedFluxCloudFields, closure_fields, closure, model, tracers, parameters)
     grid = model.grid
     launch!(grid.architecture, grid, parameters, _compute_latent_correction!, grid, closure, closure_fields,
             model.velocities, evaluated_state(model, fields.cloud), tracers[TKE_NAME])
     return nothing
 end
 
-function applied_flux_stability_pass!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, closure, model, tracers,
+function applied_flux_stability_pass!(fields::AppliedFluxCloudFields, closure_fields, closure, model, tracers,
                                       parameters)
     grid = model.grid
     compute_latent_correction!(fields, closure_fields, closure, model, tracers, parameters)
-    launch!(grid.architecture, grid, parameters, _latent_corrected_stability!, closure_fields.N², closure_fields.N²ℓ, grid, closure,
-            fields.cloud, applied_flux_state(model))
+    launch!(grid.architecture, grid, parameters, _latent_corrected_stability!, closure_fields.N², closure_fields.N²ℓ,
+            grid, closure, fields.cloud, applied_flux_state(model))
     compute_mixing_length_and_diffusivities!(closure_fields, closure, model, tracers, parameters)
     return nothing
 end
 
-@kernel function _draw_latent_conversion!(Gρθ, grid, cl, ρ)
+@kernel function _draw_latent_conversion!(Gρθ, grid, cloud, ρ)
     i, j, k = @index(Global, NTuple)
-    @inbounds Gρθ[i, j, k] -= ρ[i, j, k] * cl.Bᴸ[i, j, k] / cl.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
+    @inbounds Gρθ[i, j, k] -= ρ[i, j, k] * cloud.Bᴸ[i, j, k] / cloud.ĉᵖΠ[i, j, k] * !inactive_cell(i, j, k, grid)
 end
 
 draw_latent_conversion!(Gⁿ, fields, closure, model) = nothing
 
-function draw_latent_conversion!(Gⁿ, fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure, model)
+function draw_latent_conversion!(Gⁿ, fields::AppliedFluxCloudFields, closure, model)
     grid = model.grid
     name = AtmosphereModels.thermodynamic_density_name(model.formulation)
-    launch!(grid.architecture, grid, :xyz, _draw_latent_conversion!, Gⁿ[name], grid, fields.cloud, continuity_density(model.dynamics))
+    ρᵈ = continuity_density(model.dynamics)
+    launch!(grid.architecture, grid, :xyz, _draw_latent_conversion!, Gⁿ[name], grid, fields.cloud, ρᵈ)
     return nothing
 end
