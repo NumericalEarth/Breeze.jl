@@ -309,4 +309,4 @@ compute_temperature(𝒰₀, ::Nothing, constants) = temperature(𝒰₀, consta
 
 AtmosphereModels.instantaneous_phase_relaxation(::SaturationAdjustment) = true
 
-AtmosphereModels.holds_ice(::WarmPhaseSaturationAdjustment) = false
+AtmosphereModels.has_ice_phase(::WarmPhaseSaturationAdjustment) = false

@@ -517,5 +517,5 @@ AtmosphereModels.instantaneous_phase_relaxation(bμp::BulkMicrophysics) =
 @inline constant_formation_rate(formation::ConstantRateCondensateFormation, grid) = convert(eltype(grid), formation.rate)
 @inline constant_formation_rate(formation, grid) = zero(eltype(grid))
 
-AtmosphereModels.holds_ice(bμp::BulkMicrophysics) = AtmosphereModels.holds_ice(bμp.cloud_formation)
-AtmosphereModels.holds_ice(::NonEquilibriumCloudFormation{<:Any, Nothing}) = false
+AtmosphereModels.has_ice_phase(bμp::BulkMicrophysics) = AtmosphereModels.has_ice_phase(bμp.cloud_formation)
+AtmosphereModels.has_ice_phase(::NonEquilibriumCloudFormation{<:Any, Nothing}) = false

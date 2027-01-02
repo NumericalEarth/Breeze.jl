@@ -187,8 +187,8 @@ $(TYPEDSIGNATURES_WITH_DEFAULTS)
 
 `false` when the type of `microphysics` excludes ice, so that its ice mass fraction is zero in every cell.
 """
-holds_ice(microphysics) = true
-holds_ice(::Nothing) = false
+has_ice_phase(microphysics) = true
+has_ice_phase(::Nothing) = false
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

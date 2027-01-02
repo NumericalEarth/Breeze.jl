@@ -54,12 +54,8 @@ export
     PrescribedMixtureStatistics,
     supersaturation_statistics,
     supersaturation_statistics_model_fields,
-    standard_score,
     phase_relaxation_rate,
-    phase_relaxation_rates,
-    uniform_phase_relaxation_rates,
     instantaneous_phase_relaxation,
-    holds_ice,
 
     # Microphysics interface
     AbstractMicrophysicalState,

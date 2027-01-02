@@ -258,7 +258,7 @@ const cell_saturation_field_names = (:cell_c_q, :cell_c_θ)
 
 # A field that is read only times an amount or a rate of ice. A microphysics without ice stores none: the constant
 # field `C` stands for it
-ice_center_field(grid, microphysics, C) = AtmosphereModels.holds_ice(microphysics) ? CenterField(grid) : C(eltype(grid))
+ice_center_field(grid, microphysics, C) = AtmosphereModels.has_ice_phase(microphysics) ? CenterField(grid) : C(eltype(grid))
 
 @inline store_cell_value!(field, i, j, k, value) = @inbounds field[i, j, k] = value
 @inline store_cell_value!(::Union{OneField, ZeroField}, i, j, k, value) = nothing
