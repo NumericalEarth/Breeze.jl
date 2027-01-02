@@ -96,6 +96,10 @@ end
 # maps/moves to the grid architecture so they can be indexed inside GPU kernels.
 materialize_closure(closure, scalar_names, arch) = with_tracers(scalar_names, closure)
 materialize_closure(closures::Tuple, scalar_names, arch) = map(closure -> materialize_closure(closure, scalar_names, arch), closures)
+
+# Extended by closures that need a dynamics with prognostic momentum
+validate_closure_dynamics(closure, dynamics) = nothing
+validate_closure_dynamics(closures::Tuple, dynamics) = foreach(closure -> validate_closure_dynamics(closure, dynamics), closures)
 materialize_coriolis(coriolis, arch) = coriolis
 
 """
@@ -378,6 +382,7 @@ function AtmosphereModel(grid;
     # `materialize_closure` (extended in `SingleColumnMode`) maps over the array and moves it to the
     # grid architecture; a scalar closure just gets `with_tracers`.
     closure = materialize_closure(closure, scalar_names, arch)
+    validate_closure_dynamics(closure, dynamics)
     closure_fields = build_atmosphere_closure_fields(grid, clock, scalar_names, regularized_boundary_conditions, closure,
                                                      microphysics, stage_count(timestepper))
 

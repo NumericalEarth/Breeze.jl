@@ -316,6 +316,14 @@ end
 AtmosphereModels.solved_before_other_variables(closure::FlavorOfTKEClosure, name) =
     name === TKE_NAME && !isnothing(subgrid_distribution(closure))
 
+# The TKE receives what the solves of the momentum take from the resolved flow
+function AtmosphereModels.validate_closure_dynamics(closure::FlavorOfTKEClosure, dynamics)
+    isnothing(subgrid_distribution(closure)) && return nothing
+    isempty(AtmosphereModels.prognostic_momentum_field_names(dynamics)) || return nothing
+    throw(ArgumentError("A turbulence closure with a subgrid_distribution, such as SimplifiedHigherOrderClosure, needs " *
+                        "prognostic momentum, which $(nameof(typeof(dynamics))) does not have."))
+end
+
 # A stage solves the TKE first, with the conversions of the state of its start, and then momentum and the scalars at the
 # diffusivities of the solved TKE. Its energy budget compares the momentum of the stages (`stored_stage_fields`).
 AtmosphereModels.uses_earlier_stages(closure::VerticallyImplicitTKEClosure) = !isnothing(subgrid_distribution(closure))

@@ -91,6 +91,15 @@ end
     @test AtmosphereModel(immersed_grid; dynamics, closure = TKEBasedTurbulenceClosure()) isa AtmosphereModel
 end
 
+@testset "A subgrid distribution without prognostic momentum is an error" begin
+    grid = RectilinearGrid(default_arch; size = 4, z = (0, 1000), topology = (Flat, Flat, Bounded))
+    dynamics = PrescribedDynamics(ReferenceState(grid, ThermodynamicConstants()))
+    shoc = SimplifiedHigherOrderClosure()
+    @test_throws "prognostic momentum" AtmosphereModel(grid; dynamics, closure = shoc)
+    @test_throws ArgumentError AtmosphereModel(grid; dynamics, closure = (SmagorinskyLilly(), shoc))
+    @test AtmosphereModel(grid; dynamics, closure = TKEBasedTurbulenceClosure()) isa AtmosphereModel
+end
+
 @testset "A boundary condition of its own keeps the diffusivity of the TKE apart" begin
     grid = RectilinearGrid(default_arch; size = (4, 4), x = (0, 1), z = (0, 1), topology = (Bounded, Flat, Bounded))
     west(value) = FieldBoundaryConditions(grid, (Center(), Center(), Face()); west = ValueBoundaryCondition(value))
