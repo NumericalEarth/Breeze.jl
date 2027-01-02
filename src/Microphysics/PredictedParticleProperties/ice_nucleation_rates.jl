@@ -73,7 +73,8 @@ end
 # ice-nucleating particles: elsewhere both rates are zero whatever the fraction. The fraction of a subgrid distribution
 # is a quadrature, skipped there (an early return, see `subgrid_microphysics.jl`); without a distribution the fraction
 # is the cell's, evaluated everywhere.
-@inline nucleating_fraction_where(can_nucleate, ::Nothing, arithmetic, args...) = nucleating_fraction(nothing, args..., arithmetic)
+@inline nucleating_fraction_where(can_nucleate, ::Nothing, arithmetic, args...) =
+    nucleating_fraction(nothing, args..., arithmetic)
 
 @inline function nucleating_fraction_where(can_nucleate, distribution, arithmetic, qᵛ, args...)
     can_nucleate || return zero(qᵛ)

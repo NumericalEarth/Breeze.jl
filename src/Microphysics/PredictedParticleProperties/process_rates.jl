@@ -371,8 +371,7 @@ end
     # Melting is zero at or below freezing, or without ice mass or number.
     melting_possible = (T > p3.process_rates.freezing_temperature) & (nⁱ > 0) & (ℳ.qⁱ > 0)
     partial_melting, complete_melting = if melting_possible
-        melt_rates = ice_melting_rates(p3, ℳ.qⁱ, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants, transport, state.lookups,
-                                       exchange)
+        melt_rates = ice_melting_rates(p3, ℳ.qⁱ, nⁱ, T, qᵛ, ρ, state.ρᵗʰ, constants, transport, state.lookups, exchange)
         melt_rates.partial_melting, melt_rates.complete_melting
     else
         zero(FT), zero(FT)

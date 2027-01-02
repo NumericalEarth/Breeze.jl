@@ -499,40 +499,43 @@ end
            excess_difference * ice_relaxation / ξⁱ
 end
 
-@inline function subgrid_ice_growth(d, grid_mean, coefficients, external_driver, uniform_relaxation, τ)
+@inline function subgrid_ice_growth(distribution, grid_mean, coefficients, external_driver, uniform_relaxation, τ)
     FT = typeof(grid_mean)
+    (; m, mⁱ, βⁱ, f⁺, λ, χ, ξˡ, ξⁱˡ, degenerate) = distribution
+    (; ξⁱ, dry_ice_relaxation) = coefficients
+    c = coefficients.ice_liquid_coupling
+    εᶜˡ = coefficients.cloud_relaxation
+    s⁺ = distribution.positive_excess
+    ψ = distribution.subsaturated_share
+
     # The quadrature of the saturated part is skipped where the grid mean is taken, and where there is no ice: every
     # term of the growth is then a product with a dry-ice relaxation rate that is zero (see `subgrid_microphysics.jl`)
-    d.degenerate && return grid_mean
-    scale⁺, scale⁻ = ice_part_scales(d)
-    εⁱ⁺ = coefficients.dry_ice_relaxation * scale⁺
-    εⁱ⁻ = coefficients.dry_ice_relaxation * scale⁻
+    degenerate && return grid_mean
+    scale⁺, scale⁻ = ice_part_scales(distribution)
+    εⁱ⁺ = dry_ice_relaxation * scale⁺
+    εⁱ⁻ = dry_ice_relaxation * scale⁻
     (εⁱ⁺ == 0) & (εⁱ⁻ == 0) && return zero(FT)
-    c = coefficients.ice_liquid_coupling
-    ξⁱ = coefficients.ξⁱ
-    εᶜˡ = coefficients.cloud_relaxation
 
-    # The saturated part, over s
-    s⁺ = d.positive_excess
-    # Form the ratio last so subnormal f⁺ and s⁺ cannot produce 0 × Inf in a cloud-free cell.
-    numerator = εᶜˡ * max(0, d.χ)
-    denominator = positive_power(d.f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3))
+    # The saturated part, over s. The ratio is formed last so that subnormal f⁺ and s⁺ cannot produce 0 × Inf in a
+    # cloud-free cell
+    numerator = εᶜˡ * max(0, χ)
+    denominator = positive_power(f⁺, convert(FT, 2//3)) * positive_power(s⁺, convert(FT, 1//3))
     droplet_relaxation = safe_ratio(numerator, denominator, zero(FT))
+    λⁱ = ξⁱˡ * λ / ξˡ
 
-    λⁱ = d.ξⁱˡ * d.λ / d.ξˡ
-    saturated, = positive_part_quadrature(d) do s, i
-        @inbounds βⁱᵢ = d.βⁱ[i]
-        @inbounds bᵢ = d.mⁱ[i] - βⁱᵢ * d.m[i]
+    saturated, = positive_part_quadrature(distribution) do s, i
+        @inbounds βⁱᵢ = βⁱ[i]
+        @inbounds bᵢ = mⁱ[i] - βⁱᵢ * m[i]
         ε = uniform_relaxation + εⁱ⁺ * c + droplet_relaxation * cbrt(max(0, s))
-        δ = (1 - d.λ) * s
+        δ = (1 - λ) * s
         δⁱ = bᵢ + (βⁱᵢ - λⁱ) * s
         return local_ice_growth(εⁱ⁺, c, ξⁱ, ε, τ, external_driver, δ, δⁱ - δ) |> tuple
     end
 
     # The subsaturated part, at its moments
-    part = subsaturated_ice_exchange(d)
-    ε⁻ = uniform_relaxation + εⁱ⁻ * c + εᶜˡ * d.subsaturated_share
-    subsaturated = local_ice_growth(εⁱ⁻, c, ξⁱ, ε⁻, τ, part.P * external_driver, part.Pδ, part.Pδⁱ - part.Pδ)
+    (; P, Pδ, Pδⁱ) = subsaturated_ice_exchange(distribution)
+    ε⁻ = uniform_relaxation + εⁱ⁻ * c + εᶜˡ * ψ
+    subsaturated = local_ice_growth(εⁱ⁻, c, ξⁱ, ε⁻, τ, P * external_driver, Pδ, Pδⁱ - Pδ)
 
     return saturated + subsaturated
 end
@@ -555,8 +558,8 @@ end
 #
 # with εⁱ the dry-ice and εʷⁱ the liquid-coated-ice coefficient (one of them is zero) and ℂᵈⁱᶠᶠ₁
 # the deposition calibration factor. With `CondensationTimescaleRelaxation` εˡ = ξˡ / τ, so that
-# ωˡ = 1 / τ with τ the condensation timescale of the cloud droplets. Rain is not condensate that the subgrid condensation acts
-# on and is not included. The same εˡ and ξˡ drive `coupled_saturation_adjustment_rates`.
+# ωˡ = 1 / τ with τ the condensation timescale of the cloud droplets. Rain is not condensate that the subgrid condensation
+# acts on and is not included. The same εˡ and ξˡ drive `coupled_saturation_adjustment_rates`.
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)

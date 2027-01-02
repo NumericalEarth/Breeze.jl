@@ -12,12 +12,11 @@
 #     `subgrid_vapor_excess_correlation`). `statistics` supplies the distribution through
 #     `AtmosphereModels.supersaturation_statistics`.
 #
-# With the default `processes = CloudCondensationOnly()` Γ enters the vapor exchange of cloud liquid only: its diffusional growth and decay, the seed
-# mass with which prescribed-number droplets start that growth, and the saturation-adjustment
-# caps on those two rates. Rain, ice, aerosol activation and every collection process keep
-# their grid-mean form. Evaporation stays limited by the cloud liquid present (the clamp
-# -qᶜˡ / τ in `coupled_saturation_adjustment_rates`). With `AllProcesses()` the distribution also enters
-# the processes listed there.
+# With the default `processes = CloudCondensationOnly()` Γ enters the vapor exchange of cloud liquid only: its diffusional
+# growth and decay, the seed mass with which prescribed-number droplets start that growth, and the saturation-adjustment
+# caps on those two rates. Rain, ice, aerosol activation and every collection process keep their grid-mean form.
+# Evaporation stays limited by the cloud liquid present (the clamp -qᶜˡ / τ in `coupled_saturation_adjustment_rates`).
+# With `AllProcesses()` the distribution also enters the processes listed there.
 
 """
 $(TYPEDEF)
@@ -122,11 +121,11 @@ true
 # Gaussian plumes, shifted so that their weighted mean is the grid-mean vapor excess μ.
 @inline function subgrid_vapor_excess_correlation(::Val{true}, statistics, μ, arithmetic = IEEEArithmetic())
     FT = typeof(μ)
-    weights = map(x -> convert(FT, x), statistics.a)
-    means = map(x -> convert(FT, x), statistics.μ)
-    spreads = map(x -> convert(FT, x), statistics.σ)
-    mixture_mean = sum(map(*, weights, means))
-    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - mixture_mean, σᵢ, arithmetic), weights, means, spreads)
+    a = map(x -> convert(FT, x), statistics.a)
+    μᵖ = map(x -> convert(FT, x), statistics.μ)
+    σ = map(x -> convert(FT, x), statistics.σ)
+    μ̄ = sum(map(*, a, μᵖ))
+    terms = map((aᵢ, μᵢ, σᵢ) -> aᵢ * gaussian_excess_correlation(μ + μᵢ - μ̄, σᵢ, arithmetic), a, μᵖ, σ)
     return sum(terms)
 end
 

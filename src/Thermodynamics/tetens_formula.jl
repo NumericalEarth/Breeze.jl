@@ -157,8 +157,7 @@ end
 # ∂ ln pᵛ⁺ / ∂T of Tetens' formula, a (Tᵣ - δT) / (T - δT)²
 @inline tetens_∂ln_pᵛ⁺_∂T(T, a, Tᵣ, δT) = a * (Tᵣ - δT) / ((T - δT) * (T - δT))
 
-@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants,
-                            ::PlanarLiquidSurface)
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants, ::PlanarLiquidSurface)
     formula = constants.saturation_vapor_pressure
     a = formula.liquid_coefficient
     Tᵣ = formula.reference_temperature
@@ -166,8 +165,7 @@ end
     return tetens_∂ln_pᵛ⁺_∂T(T, a, Tᵣ, δT)
 end
 
-@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants,
-                            ::PlanarIceSurface)
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants, ::PlanarIceSurface)
     formula = constants.saturation_vapor_pressure
     a = formula.ice_coefficient
     Tᵣ = formula.reference_temperature
@@ -176,8 +174,7 @@ end
 end
 
 # The mixed-phase surface interpolates the pressures linearly in the liquid fraction λ
-@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants,
-                            surface::PlanarMixedPhaseSurface)
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants, surface::PlanarMixedPhaseSurface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
     ∂ln_pᵛ⁺ˡ∂T = ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface())

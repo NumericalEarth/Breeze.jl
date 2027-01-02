@@ -156,20 +156,20 @@ so the relaxation keeps its bounds.
 @inline cloud_relaxation_target(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ) =
     end_of_stage_cloud_equilibrium(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, state, nᶜˡ).equilibrium
 
-# The equilibrium condensate q★(q) = max(0, s̄ + Γ(q)) / ξˡ of the placement of `d` at the cloud liquid `q`.
-# The `invariants` of `d` (`placement_invariants`) do not depend on `q`.
-@inline function placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ,
-                                               invariants = placement_invariants(d))
-    placement = placement_with_cloud_liquid(d, q, p3, ρ, transport, nᶜˡ, invariants.moments)
+# The equilibrium condensate q★(q) = max(0, s̄ + Γ(q)) / ξˡ of the placement of `distribution` at the cloud liquid `q`.
+# The `invariants` of `distribution` (`placement_invariants`) do not depend on `q`.
+@inline function placed_equilibrium_condensate(distribution, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ,
+                                               invariants = placement_invariants(distribution))
+    placement = placement_with_cloud_liquid(distribution, q, p3, ρ, transport, nᶜˡ, invariants.moments)
     Γ★ = placed_condensation_correlation(placement, Γ, invariants.saturated_density)
     return liquid_equilibrium_condensate(Γ★, saturation_excess, ξˡ)
 end
 
-# The quadratures of the placement of `d` that do not depend on the cloud liquid: the saturation excess moments of
+# The quadratures of the placement of `distribution` that do not depend on the cloud liquid: the saturation excess moments of
 # its distribution and the density of its saturated excess. The distribution carries both.
-@inline function placement_invariants(d)
-    moments = (; d.f⁺, s⁺ = d.positive_excess, d.f⁻, s⁻ = d.negative_excess)
-    return (; moments, d.saturated_density)
+@inline function placement_invariants(distribution)
+    moments = (; distribution.f⁺, s⁺ = distribution.positive_excess, distribution.f⁻, s⁻ = distribution.negative_excess)
+    return (; moments, distribution.saturated_density)
 end
 
 # Bisections of the solve for the cloud the stage ends with (`end_of_stage_cloud_equilibrium`)
@@ -177,11 +177,11 @@ const end_of_stage_cloud_bisections = 10
 
 # Solve q = q₀ + w q★(q) for the cloud liquid q that the stage ends with, q★(q) the equilibrium condensate of the
 # distribution at that cloud: a fixed number of bisections of [q₀, q₀ + w q★(q₀)], then a linear interpolation.
-@inline function end_of_stage_cloud_equilibrium(d, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, transport, nᶜˡ,
+@inline function end_of_stage_cloud_equilibrium(distribution, Γ, saturation_excess, ξˡ, q₀, w, p3, ρ, transport, nᶜˡ,
                                                 bisections = end_of_stage_cloud_bisections)
-    invariants = placement_invariants(d)
+    invariants = placement_invariants(distribution)
     equilibrium_condensate(q) =
-        placed_equilibrium_condensate(d, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
+        placed_equilibrium_condensate(distribution, q, Γ, saturation_excess, ξˡ, p3, ρ, transport, nᶜˡ, invariants)
 
     lower = q₀
     q★ˡ = equilibrium_condensate(lower)
@@ -201,11 +201,11 @@ const end_of_stage_cloud_bisections = 10
     end
 
     # The same interpolation of q and q★, so that q = q₀ + w q★ holds to round-off
-    residualˡ = lower - q₀ - w * q★ˡ
-    residualᵘ = upper - q₀ - w * q★ᵘ
-    θ = clamp(safe_ratio(-residualˡ, residualᵘ - residualˡ, one(w)), zero(w), one(w))
-    cloud_liquid = lower + θ * (upper - lower)
-    equilibrium = q★ˡ + θ * (q★ᵘ - q★ˡ)
+    Rˡ = lower - q₀ - w * q★ˡ
+    Rᵘ = upper - q₀ - w * q★ᵘ
+    α = clamp(safe_ratio(-Rˡ, Rᵘ - Rˡ, one(w)), zero(w), one(w))
+    cloud_liquid = lower + α * (upper - lower)
+    equilibrium = q★ˡ + α * (q★ᵘ - q★ˡ)
     return (; cloud_liquid, equilibrium, bracket = upper - lower)
 end
 
@@ -243,7 +243,8 @@ end
     #
     # The external forcing Aˡ changes the excess over the stage. The rate state already holds its
     # effect since the stage start where it is ahead of it, so only the rest of the interval is added.
-    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, state.P, temperature_tendency, pressure_tendency, constants, p3.arithmetic)
+    Aˡ = external_vapor_excess_forcing(qᵛ⁺ˡ, PlanarLiquidSurface(), T, state.P, temperature_tendency, pressure_tendency,
+                                       constants, p3.arithmetic)
     vapor_excess = qᵛ - qᵛ⁺ˡ + ξˡ * stage.Δqᵛ + stage.Δtᶠ * Aˡ
     # Tiny cloud in subsaturated air evaporates no slower than over `sink_limiting_timescale`
     subsaturated = @withmath p3.arithmetic (vapor_excess / max(qᵛ⁺ˡ, FT(parameters.floors.divisor))) <
