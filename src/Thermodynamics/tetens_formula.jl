@@ -7,25 +7,25 @@ struct TetensFormula{FT}
     ice_temperature_offset :: FT
 end
 
-function Base.summary(tf::TetensFormula{FT}) where FT
+function Base.summary(formula::TetensFormula{FT}) where FT
     return string("TetensFormula{", FT, "}(",
-                  "pᵣ=", prettysummary(tf.reference_saturation_vapor_pressure), ", ",
-                  "Tᵣ=", prettysummary(tf.reference_temperature), ", ",
-                  "aˡ=", prettysummary(tf.liquid_coefficient), ", ",
-                  "δTˡ=", prettysummary(tf.liquid_temperature_offset), ", ",
-                  "aⁱ=", prettysummary(tf.ice_coefficient), ", ",
-                  "δTⁱ=", prettysummary(tf.ice_temperature_offset), ")")
+                  "pᵣ=", prettysummary(formula.reference_saturation_vapor_pressure), ", ",
+                  "Tᵣ=", prettysummary(formula.reference_temperature), ", ",
+                  "aˡ=", prettysummary(formula.liquid_coefficient), ", ",
+                  "δTˡ=", prettysummary(formula.liquid_temperature_offset), ", ",
+                  "aⁱ=", prettysummary(formula.ice_coefficient), ", ",
+                  "δTⁱ=", prettysummary(formula.ice_temperature_offset), ")")
 end
 
-Base.show(io::IO, tf::TetensFormula) = print(io, summary(tf))
+Base.show(io::IO, formula::TetensFormula) = print(io, summary(formula))
 
-function Adapt.adapt_structure(to, tf::TetensFormula)
-    pᵛ⁺ᵣ = adapt(to, tf.reference_saturation_vapor_pressure)
-    Tᵣ = adapt(to, tf.reference_temperature)
-    aˡ = adapt(to, tf.liquid_coefficient)
-    δTˡ = adapt(to, tf.liquid_temperature_offset)
-    aⁱ = adapt(to, tf.ice_coefficient)
-    δTⁱ = adapt(to, tf.ice_temperature_offset)
+function Adapt.adapt_structure(to, formula::TetensFormula)
+    pᵛ⁺ᵣ = adapt(to, formula.reference_saturation_vapor_pressure)
+    Tᵣ = adapt(to, formula.reference_temperature)
+    aˡ = adapt(to, formula.liquid_coefficient)
+    δTˡ = adapt(to, formula.liquid_temperature_offset)
+    aⁱ = adapt(to, formula.ice_coefficient)
+    δTⁱ = adapt(to, formula.ice_temperature_offset)
     FT = typeof(pᵛ⁺ᵣ)
     return TetensFormula{FT}(pᵛ⁺ᵣ, Tᵣ, aˡ, δTˡ, aⁱ, δTⁱ)
 end
@@ -108,11 +108,11 @@ pᵛ⁺(T) = pᵛ⁺ᵣ \\exp \\left( aˡ \\frac{T - Tᵣ}{T - δTˡ} \\right)
 ```
 """
 @inline function saturation_vapor_pressure(T, constants::TetensFormulaThermodynamicConstants, ::PlanarLiquidSurface)
-    tf = constants.saturation_vapor_pressure
-    pᵛ⁺ᵣ = tf.reference_saturation_vapor_pressure
-    a = tf.liquid_coefficient
-    Tᵣ = tf.reference_temperature
-    δT = tf.liquid_temperature_offset
+    formula = constants.saturation_vapor_pressure
+    pᵛ⁺ᵣ = formula.reference_saturation_vapor_pressure
+    a = formula.liquid_coefficient
+    Tᵣ = formula.reference_temperature
+    δT = formula.liquid_temperature_offset
     return pᵛ⁺ᵣ * exp(a * (T - Tᵣ) / (T - δT))
 end
 
@@ -132,11 +132,11 @@ pᵛ⁺(T) = pᵛ⁺ᵣ \\exp \\left( aⁱ \\frac{T - Tᵣ}{T - δTⁱ} \\right)
 * Tetens, O. (1930). Über einige meteorologische Begriffe. Zeitschrift für Geophysik 6, 297–309.
 """
 @inline function saturation_vapor_pressure(T, constants::TetensFormulaThermodynamicConstants, ::PlanarIceSurface)
-    tf = constants.saturation_vapor_pressure
-    pᵛ⁺ᵣ = tf.reference_saturation_vapor_pressure
-    a = tf.ice_coefficient
-    Tᵣ = tf.reference_temperature
-    δT = tf.ice_temperature_offset
+    formula = constants.saturation_vapor_pressure
+    pᵛ⁺ᵣ = formula.reference_saturation_vapor_pressure
+    a = formula.ice_coefficient
+    Tᵣ = formula.reference_temperature
+    δT = formula.ice_temperature_offset
     return pᵛ⁺ᵣ * exp(a * (T - Tᵣ) / (T - δT))
 end
 
@@ -155,37 +155,38 @@ based on the liquid fraction.
 end
 
 # ∂ ln pᵛ⁺ / ∂T of Tetens' formula, a (Tᵣ - δT) / (T - δT)²
-@inline tetens_log_pressure_temperature_derivative(T, a, Tᵣ, δT) = a * (Tᵣ - δT) / ((T - δT) * (T - δT))
+@inline tetens_∂ln_pᵛ⁺_∂T(T, a, Tᵣ, δT) = a * (Tᵣ - δT) / ((T - δT) * (T - δT))
 
-@inline function ∂ln_pᵛ⁺_∂T(T,
-                            constants::TetensFormulaThermodynamicConstants,
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants,
                             ::PlanarLiquidSurface)
-    tf = constants.saturation_vapor_pressure
-    return tetens_log_pressure_temperature_derivative(T, tf.liquid_coefficient, tf.reference_temperature, tf.liquid_temperature_offset)
+    formula = constants.saturation_vapor_pressure
+    a = formula.liquid_coefficient
+    Tᵣ = formula.reference_temperature
+    δT = formula.liquid_temperature_offset
+    return tetens_∂ln_pᵛ⁺_∂T(T, a, Tᵣ, δT)
 end
 
-@inline function ∂ln_pᵛ⁺_∂T(T,
-                            constants::TetensFormulaThermodynamicConstants,
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants,
                             ::PlanarIceSurface)
-    tf = constants.saturation_vapor_pressure
-    return tetens_log_pressure_temperature_derivative(T, tf.ice_coefficient, tf.reference_temperature, tf.ice_temperature_offset)
+    formula = constants.saturation_vapor_pressure
+    a = formula.ice_coefficient
+    Tᵣ = formula.reference_temperature
+    δT = formula.ice_temperature_offset
+    return tetens_∂ln_pᵛ⁺_∂T(T, a, Tᵣ, δT)
 end
 
 # The mixed-phase surface interpolates the pressures linearly in the liquid fraction λ
-@inline function ∂ln_pᵛ⁺_∂T(T,
-                            constants::TetensFormulaThermodynamicConstants,
+@inline function ∂ln_pᵛ⁺_∂T(T, constants::TetensFormulaThermodynamicConstants,
                             surface::PlanarMixedPhaseSurface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
-    ∂ˡ = ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface())
-    ∂ⁱ = ∂ln_pᵛ⁺_∂T(T, constants, PlanarIceSurface())
+    ∂ln_pᵛ⁺ˡ∂T = ∂ln_pᵛ⁺_∂T(T, constants, PlanarLiquidSurface())
+    ∂ln_pᵛ⁺ⁱ∂T = ∂ln_pᵛ⁺_∂T(T, constants, PlanarIceSurface())
     λ = surface.liquid_fraction
-    return (λ * pᵛ⁺ˡ * ∂ˡ + (1 - λ) * pᵛ⁺ⁱ * ∂ⁱ) / (λ * pᵛ⁺ˡ + (1 - λ) * pᵛ⁺ⁱ)
+    return (λ * pᵛ⁺ˡ * ∂ln_pᵛ⁺ˡ∂T + (1 - λ) * pᵛ⁺ⁱ * ∂ln_pᵛ⁺ⁱ∂T) / (λ * pᵛ⁺ˡ + (1 - λ) * pᵛ⁺ⁱ)
 end
 
-@inline function ∂ln_pᵛ⁺_∂λ(T,
-                            constants::TetensFormulaThermodynamicConstants,
-                            surface)
+@inline function ∂ln_pᵛ⁺_∂λ(T, constants::TetensFormulaThermodynamicConstants, surface)
     pᵛ⁺ˡ = saturation_vapor_pressure(T, constants, PlanarLiquidSurface())
     pᵛ⁺ⁱ = saturation_vapor_pressure(T, constants, PlanarIceSurface())
     return (pᵛ⁺ˡ - pᵛ⁺ⁱ) / saturation_vapor_pressure(T, constants, surface)
