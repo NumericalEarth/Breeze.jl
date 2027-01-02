@@ -647,10 +647,13 @@ end
     tendencies = map(schemes) do scheme
         model = compressible(hill_grid(), scheme)
         td = model.advection.momentum.time_discretization
-        td isa AdaptiveVerticallyImplicitDiscretization && (td.Δt[] = 1)
+        model.clock.last_Δt = 1.0
         set!(model; ρ = (x, z) -> 1.2 * exp(-z / 8e3), θ = 300, u = (x, z) -> 10 + z / 1000,
              w = (x, z) -> sin(2π * x / terrain_L) * sin(π * z / terrain_H))
         update_state!(model, [])
+        if td isa AdaptiveVerticallyImplicitDiscretization
+            @test td.Δt[] == 1.0
+        end
         (copy(interior(model.timestepper.Gⁿ.ρu)), copy(interior(model.timestepper.Gⁿ.ρw)))
     end
     @test tendencies[1][1] == tendencies[2][1]
