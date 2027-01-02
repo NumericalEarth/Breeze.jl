@@ -786,7 +786,9 @@ uses_earlier_stages(closures::Tuple) = any(uses_earlier_stages, closures)
 build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics, stages) =
     build_closure_fields(grid, clock, scalar_names, boundary_conditions, closure)
 build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closures::Tuple, microphysics, stages) =
-    map(closure -> build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics, stages), closures)
+    map(closures) do closure
+        build_atmosphere_closure_fields(grid, clock, scalar_names, boundary_conditions, closure, microphysics, stages)
+    end
 
 #####
 ##### The hooks of a tuple of closures: each member's, in the order of the tuple

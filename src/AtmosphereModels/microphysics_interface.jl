@@ -1956,5 +1956,7 @@ Adapt.adapt_structure(to, c::PrognosticCloudLiquid) = PrognosticCloudLiquid(adap
 # The mass fractions `(liquid, ice)` of the distributed condensate of a cell with the moisture mass fractions `q`
 @inline distributed_condensate_fractions(::AllCondensate, i, j, k, ρ, q) = (q.liquid, q.ice)
 @inline distributed_condensate_fractions(c::DiagnosedCloud, i, j, k, ρ, q) = @inbounds (c.qᶜˡ[i, j, k], c.qᶜⁱ[i, j, k])
-@inline distributed_condensate_fractions(c::DiagnosedCloud{<:Any, Nothing}, i, j, k, ρ, q) = @inbounds (c.qᶜˡ[i, j, k], zero(q.ice))
-@inline distributed_condensate_fractions(c::PrognosticCloudLiquid, i, j, k, ρ, q) = @inbounds (c.ρqᶜˡ[i, j, k] / ρ, zero(q.ice))
+@inline distributed_condensate_fractions(c::DiagnosedCloud{<:Any, Nothing}, i, j, k, ρ, q) =
+    @inbounds (c.qᶜˡ[i, j, k], zero(q.ice))
+@inline distributed_condensate_fractions(c::PrognosticCloudLiquid, i, j, k, ρ, q) =
+    @inbounds (c.ρqᶜˡ[i, j, k] / ρ, zero(q.ice))

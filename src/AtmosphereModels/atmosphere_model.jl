@@ -22,7 +22,8 @@ methods that Oceananigans defines for the same names.
 """
 atmosphere_time_stepper(name::Symbol, args...; kwargs...) = atmosphere_time_stepper(Val(name), args...; kwargs...)
 atmosphere_time_stepper(name, args...; kwargs...) = TimeStepper(name, args...; kwargs...)
-using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, closure_required_tracers, VerticallyImplicitTimeDiscretization
+using Oceananigans.TurbulenceClosures: implicit_diffusion_solver, closure_required_tracers,
+                                         VerticallyImplicitTimeDiscretization
 using Oceananigans.TimeSteppers: time_discretization
 using Oceananigans.Utils: launch!, prettytime, prettykeys, with_tracers
 

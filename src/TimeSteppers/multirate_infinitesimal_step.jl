@@ -185,10 +185,12 @@ function MultirateInfinitesimalStep(grid, prognostic_fields;
     residual = recombines_stage_increments(tableau) ? stage_residual_storage(grid, dynamics, substepper) : nothing
     transport_mass_fluxes = transport_mass_flux_storage(scalar_tendencies, grid, tableau)
 
-    return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver, substepper,
-                                      rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
-                                      transport_density_accumulator_storage(substepper, storage, grid, U⁰, fold, s), residual, transport_mass_fluxes,
-                                      Ref(unroll_stages ? stage : stage_ref_value(arch, storage, rounding, substepper, stage)))
+    transport_density = transport_density_accumulator_storage(substepper, storage, grid, U⁰, fold, s)
+    stage_ref = Ref(unroll_stages ? stage : stage_ref_value(arch, storage, rounding, substepper, stage))
+
+    return MultirateInfinitesimalStep(relinearize_stages, fold, tableau, weights, storage, U⁰, Gⁿ, implicit_solver,
+                                      substepper, rounding, Uⁿ, accumulators, fast_tendency, scalar_tendencies, step_start,
+                                      transport_density, residual, transport_mass_fluxes, stage_ref)
 end
 
 # The substepper of the fast tendency (see `single_column_multirate_infinitesimal_step.jl` for
