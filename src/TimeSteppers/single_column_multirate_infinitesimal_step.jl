@@ -23,7 +23,15 @@ AtmosphereModels.slow_dynamics(::MultirateInfinitesimalStep, dynamics::Anelastic
 
 const SubstepperFreeMultirateStep = MultirateInfinitesimalStep{<:Any, <:Any, <:Any, <:Any, <:Any, Nothing}
 
-Oceananigans.prognostic_state(::SubstepperFreeMultirateStep) = nothing
+# The tendencies of the first stage are built at the end of the step before, and the microphysics limits them by its Δt:
+# a restart builds them with the same one
+Oceananigans.prognostic_state(ts::SubstepperFreeMultirateStep) = (; outer_Δt = ts.stage[].outer_Δt)
+Oceananigans.restore_prognostic_state!(ts::SubstepperFreeMultirateStep, ::Nothing) = ts
+
+function Oceananigans.restore_prognostic_state!(ts::SubstepperFreeMultirateStep, from)
+    set_multirate_stage!(ts, 1, from.outer_Δt)
+    return ts
+end
 
 function assemble_single_column_stage_forcing!(ts::MultirateInfinitesimalStep, model, Δt)
     for name in keys(prognostic_fields(model))
