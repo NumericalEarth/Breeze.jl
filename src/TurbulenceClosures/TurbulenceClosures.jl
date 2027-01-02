@@ -38,6 +38,7 @@ using Oceananigans.BoundaryConditions: BoundaryConditions, FieldBoundaryConditio
 using Oceananigans.BuoyancyFormulations: ∂z_b
 using Oceananigans.Fields: Field, CenterField, XFaceField, YFaceField, ZFaceField, OneField, ZeroField
 using Oceananigans.Grids: BoundarySide, Center, Face, TwoSided, inactive_cell, topology
+using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid
 
 using Oceananigans.Operators:
     # Face-centered difference operators with area metrics

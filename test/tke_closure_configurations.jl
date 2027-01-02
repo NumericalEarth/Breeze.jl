@@ -16,6 +16,7 @@ using Oceananigans
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Grids: topology
 using Oceananigans.BoundaryConditions: ImpenetrableBoundaryCondition
+using Oceananigans.ImmersedBoundaries: ImmersedBoundaryGrid, GridFittedBottom
 using Oceananigans.TurbulenceClosures: ExplicitTimeDiscretization
 using Test
 
@@ -79,6 +80,15 @@ end
     @test sprint(show, ReturnToIsotropyTimeScale()) == "ReturnToIsotropyTimeScale()"
     @test occursin("width = 0.01", sprint(show, Breeze.TurbulenceClosures.SmoothClipping(Float64)))
     @test sprint(show, PerColumnCoefficient(zeros(2, 3))) == "PerColumnCoefficient of 2×3 Matrix{Float64}"
+end
+
+@testset "A subgrid distribution on an immersed grid is an error" begin
+    grid = RectilinearGrid(default_arch; size = (4, 4), x = (0, 4000), z = (0, 1000), topology = (Periodic, Flat, Bounded))
+    immersed_grid = ImmersedBoundaryGrid(grid, GridFittedBottom(x -> 300))
+    dynamics = AnelasticDynamics(ReferenceState(immersed_grid, ThermodynamicConstants()))
+    @test_throws "terrain-following grid" AtmosphereModel(immersed_grid; dynamics, closure = SimplifiedHigherOrderClosure())
+    @test_throws ArgumentError AtmosphereModel(immersed_grid; dynamics, closure = (SmagorinskyLilly(), SimplifiedHigherOrderClosure()))
+    @test AtmosphereModel(immersed_grid; dynamics, closure = TKEBasedTurbulenceClosure()) isa AtmosphereModel
 end
 
 @testset "A boundary condition of its own keeps the diffusivity of the TKE apart" begin

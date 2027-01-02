@@ -78,9 +78,21 @@ function validate_column_grid(grid, values)
     return nothing
 end
 
-validate_closure_grid(grid, closure) = nothing
-validate_closure_grid(grid, closure::TKEBasedTurbulenceClosure{<:Any, <:Any, <:Any, <:Any, <:PerColumnCoefficient}) =
-    validate_column_grid(grid, closure.minimum_tke.values)
+function validate_closure_grid(grid, closure)
+    validate_coefficient_grid(grid, closure.minimum_tke)
+    validate_distribution_grid(grid, closure.subgrid_distribution)
+    return nothing
+end
+
+validate_coefficient_grid(grid, coefficient) = nothing
+validate_coefficient_grid(grid, coefficient::PerColumnCoefficient) = validate_column_grid(grid, coefficient.values)
+
+# The moments of a face beside an immersed cell would read its temperature, which is zero
+validate_distribution_grid(grid, distribution) = nothing
+validate_distribution_grid(grid::ImmersedBoundaryGrid, ::Nothing) = nothing
+validate_distribution_grid(grid::ImmersedBoundaryGrid, distribution) =
+    throw(ArgumentError("A turbulence closure with a subgrid_distribution, such as SimplifiedHigherOrderClosure, does not " *
+                        "support an ImmersedBoundaryGrid. Use a terrain-following grid for topography."))
 
 """
 $(TYPEDSIGNATURES_WITH_DEFAULTS)
