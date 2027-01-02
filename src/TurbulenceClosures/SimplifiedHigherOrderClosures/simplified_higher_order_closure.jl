@@ -10,9 +10,20 @@ subgrid distribution. A closure is a `SimplifiedHigherOrderClosure` when it has 
 Differences from E3SM and combinations of coefficients that the closure cannot tell apart:
 
 - The buoyancy production of the TKE is the downgradient flux `-Kᶜ N²` of the static stability (with the latent
-  and surface parts of `AppliedFluxEnergetics`), not
-  the buoyancy flux of the assumed PDF: the PDF's `w′θᵛ′` and `w′qˡ′`, from which E3SM
-  takes the TKE budget, are not stored.
+  and surface parts of `AppliedFluxEnergetics`), not the buoyancy flux of the assumed PDF: the PDF's `w′θᵛ′` and
+  `w′qˡ′`, from which E3SM takes the TKE budget, are not stored.
+- The bounds of the assumed PDF are smooth ([`SmoothClipping`](@ref)) where E3SM takes a `min` and a `max`.
+- The share of the skewness of `w` that `qᵗ` takes is a smooth function of the distance of the components, in place
+  of a linear ramp between the normalized distances 0.2 and 0.4.
+- The third moment of `w` saturates toward its bound along an odd quintic polynomial; E3SM sets it to 0.02 m³ s⁻³
+  beyond the bound.
+- The stratification number of the third moment saturates at half its first pole in stable air; E3SM does not bound it.
+- The condensate of every parcel of a component is at most the mean water of the component; E3SM caps only the mean
+  condensate of the component.
+- The second moments that E3SM diagnoses from the surface fluxes are not used: the surface face takes the moments of
+  the face above.
+- The bounds of the return-to-isotropy time scale are smooth, and it is damped in unstable air too, where E3SM leaves
+  it undamped. E3SM's diffusivities for a stable boundary layer over a cold surface are not included.
 - The dissipation coefficients `ℂᴰ₁, …, ℂᴰ₅` enter only through one product,
   `𝕊ᴰ = ℂᴰ₁³ / ℂᴰ₂⁴ × (ℂᴰ₃ + ℂᴰ₄) / ℂᴰ₅`, and the mixing length coefficients `ℂˡ₁` and `ℂˡ₂` only through
   their ratio `ℂˡ₁ / ℂˡ₂`. Calibrating more than one coefficient of each group fits a single quantity.
