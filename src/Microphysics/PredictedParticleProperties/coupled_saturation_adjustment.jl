@@ -501,20 +501,21 @@ end
 
 @inline function subgrid_ice_growth(distribution, grid_mean, coefficients, external_driver, uniform_relaxation, τ)
     FT = typeof(grid_mean)
-    (; m, mⁱ, βⁱ, f⁺, λ, χ, ξˡ, ξⁱˡ, degenerate) = distribution
-    (; ξⁱ, dry_ice_relaxation) = coefficients
-    c = coefficients.ice_liquid_coupling
-    εᶜˡ = coefficients.cloud_relaxation
-    s⁺ = distribution.positive_excess
-    ψ = distribution.subsaturated_share
 
     # The quadrature of the saturated part is skipped where the grid mean is taken, and where there is no ice: every
     # term of the growth is then a product with a dry-ice relaxation rate that is zero (see `subgrid_microphysics.jl`)
-    degenerate && return grid_mean
+    distribution.degenerate && return grid_mean
+    (; ξⁱ, dry_ice_relaxation) = coefficients
     scale⁺, scale⁻ = ice_part_scales(distribution)
     εⁱ⁺ = dry_ice_relaxation * scale⁺
     εⁱ⁻ = dry_ice_relaxation * scale⁻
     (εⁱ⁺ == 0) & (εⁱ⁻ == 0) && return zero(FT)
+
+    (; m, mⁱ, βⁱ, f⁺, λ, χ, ξˡ, ξⁱˡ) = distribution
+    s⁺ = distribution.positive_excess
+    ψ = distribution.subsaturated_share
+    c = coefficients.ice_liquid_coupling
+    εᶜˡ = coefficients.cloud_relaxation
 
     # The saturated part, over s. The ratio is formed last so that subnormal f⁺ and s⁺ cannot produce 0 × Inf in a
     # cloud-free cell

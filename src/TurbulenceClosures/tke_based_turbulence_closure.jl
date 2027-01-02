@@ -516,10 +516,10 @@ end
 """
 $(TYPEDEF)
 
-Precomputed fields for [`TKEBasedTurbulenceClosure`](@ref): the three diffusivities, the static
-stability ``N²``, the mixing length ``ℓ``, the implicit linear coefficient and, with a subgrid distribution,
-its fields. Unlike CATKE's, the mixing length is stored, because its nonlocal formulations are computed column by column rather than
-pointwise; `closure_fields.ℓᵐ` is the diagnostic of ``ℓ`` from the model state.
+Precomputed fields for [`TKEBasedTurbulenceClosure`](@ref): the three diffusivities, the static stability ``N²``, the
+mixing length ``ℓ``, the implicit linear coefficient and, with a subgrid distribution, its fields. Unlike CATKE's, the
+mixing length is stored, because its nonlocal formulations are computed column by column rather than pointwise;
+`closure_fields.ℓᵐ` is the diagnostic of ``ℓ`` from the model state.
 """
 struct TKEClosureFields{K, N, L, KC, LC, SG, CS, C, S, E}
     Kᵘ :: K # eddy diffusivity for momentum, at (Center, Center, Face)

@@ -79,23 +79,29 @@ function DoubleGaussian(FT::DataType = Oceananigans.defaults.FloatType;
     variance_transport = convert_component(FT, variance_transport)
     variance_stability_functions = convert_component(FT, variance_stability_functions)
     tke_transport = convert_component(FT, tke_transport)
-    return DoubleGaussian(time_scale, second_moments, third_moment, stratification_number_bound,
-                               skewness, assumed_pdf, variance_transport,
-                               variance_stability_functions, tke_transport, convert(FT, ℂᵐ))
+    return DoubleGaussian(time_scale, second_moments, third_moment, stratification_number_bound, skewness, assumed_pdf,
+                          variance_transport, variance_stability_functions, tke_transport, convert(FT, ℂᵐ))
 end
 
-convert_eltype(::Type{FT}, distribution::DoubleGaussian) where FT =
-    DoubleGaussian(convert_eltype(FT, distribution.time_scale), map(c -> convert_component(FT, c),
-                        (distribution.second_moments, distribution.third_moment, distribution.stratification_number_bound, distribution.skewness,
-                         distribution.assumed_pdf, distribution.variance_transport,
-                         distribution.variance_stability_functions, distribution.tke_transport, distribution.ℂᵐ))...)
+function convert_eltype(::Type{FT}, distribution::DoubleGaussian) where FT
+    (; time_scale, second_moments, third_moment, stratification_number_bound, skewness, assumed_pdf,
+       variance_transport, variance_stability_functions, tke_transport, ℂᵐ) = distribution
+
+    components = (second_moments, third_moment, stratification_number_bound, skewness, assumed_pdf,
+                  variance_transport, variance_stability_functions, tke_transport, ℂᵐ)
+
+    return DoubleGaussian(convert_eltype(FT, time_scale), map(c -> convert_component(FT, c), components)...)
+end
 
 convert_component(FT, ::Nothing) = nothing
 convert_component(FT, c) = convert_eltype(FT, c)
 convert_component(FT, c::Number) = convert(FT, c)
 
-Base.summary(distribution::DoubleGaussian) = string("DoubleGaussian(", nameof(typeof(distribution.assumed_pdf)), ", third moment: ",
-                                              distribution.third_moment === nothing ? "none" : nameof(typeof(distribution.third_moment)), ")")
+function Base.summary(distribution::DoubleGaussian)
+    (; assumed_pdf, third_moment) = distribution
+    third_moment_name = third_moment === nothing ? "none" : nameof(typeof(third_moment))
+    return string("DoubleGaussian(", nameof(typeof(assumed_pdf)), ", third moment: ", third_moment_name, ")")
+end
 
 struct AppliedFluxEnergetics end
 
@@ -325,9 +331,9 @@ struct SpecificValue{F, R}
     density :: R
 end
 
-Adapt.adapt_structure(to, state::SpecificValue) = SpecificValue(adapt(to, state.field), adapt(to, state.density))
-@inline Base.getindex(state::SpecificValue, i, j, k) = @inbounds state.field[i, j, k] / state.density[i, j, k]
-@inline Base.getindex(state::SpecificValue{<:Any, Nothing}, i, j, k) = @inbounds state.field[i, j, k]
+Adapt.adapt_structure(to, q::SpecificValue) = SpecificValue(adapt(to, q.field), adapt(to, q.density))
+@inline Base.getindex(q::SpecificValue, i, j, k) = @inbounds q.field[i, j, k] / q.density[i, j, k]
+@inline Base.getindex(q::SpecificValue{<:Any, Nothing}, i, j, k) = @inbounds q.field[i, j, k]
 
 # The kernels here form the structs below themselves, from the densities that they hold already
 struct XFaceVelocity{F, R, G}
@@ -449,7 +455,7 @@ end
                                          state.microphysics, state.microphysical_fields, state.constants,
                                          state.exner_exponent, state.standard_pressure)
 
-# θʷ and qʷ of the state `state`: those stored for an evaluation of the closure fields (`evaluated_state`), or else formed
+# θʷ and qʷ of `state`: those stored for an evaluation of the closure fields (`evaluated_state`), or else formed
 # where they are read
 @inline distributed_water_values(stored, state, grid, condensate) = stored
 @inline distributed_water_values(::Nothing, state, grid, condensate) =
@@ -752,13 +758,13 @@ end
 
             ω⁺ = stored_phase_relaxation_rates(cloud, i, j, k, grid, state)
             ω⁻ = stored_phase_relaxation_rates(cloud, i, j, k-1, grid, state)
-            ωⁱ = (ω⁺.ωᵈⁱ + ω⁻.ωᵈⁱ) / 2
+            ωᵈⁱ = (ω⁺.ωᵈⁱ + ω⁻.ωᵈⁱ) / 2
             ωˡ = (ω⁺.ωˡ + ω⁻.ωˡ) / 2
 
             # The covariance of the ice outside the distribution with the excess, bounded by the variances of both
             ∂z_qⁱ = (convert(FT, outside_ice(held, i, j, k)) - convert(FT, outside_ice(held, i, j, k-1))) / Δz
-            qⁱ′sⁱ′★ = τᵠ * (2 * K * ∂z_qⁱ * ∂z_sⁱ + ωⁱ * sⁱ′²) / (1 + τᵠ * ωⁱ)
-            qⁱ′² = τᵠ * (2 * K * ∂z_qⁱ * ∂z_qⁱ + 2 * ωⁱ * qⁱ′sⁱ′★)
+            qⁱ′sⁱ′★ = τᵠ * (2 * K * ∂z_qⁱ * ∂z_sⁱ + ωᵈⁱ * sⁱ′²) / (1 + τᵠ * ωᵈⁱ)
+            qⁱ′² = τᵠ * (2 * K * ∂z_qⁱ * ∂z_qⁱ + 2 * ωᵈⁱ * qⁱ′sⁱ′★)
             bound = sqrt(max(0, qⁱ′²) * sⁱ′²)
             scale = max(bound, abs(qⁱ′sⁱ′★))
             correlated = scale > 0
