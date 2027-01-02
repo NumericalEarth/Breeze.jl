@@ -94,13 +94,13 @@ set_moist_initial_state!(model) = set!(model; ρ=model.dynamics.reference_state.
                                        θ=(x, y, z) -> 300 + 0.1 * sin(2π * x / 1e3),
                                        qᵗ=(x, y, z) -> 0.008 + 0.001 * cos(2π * x / 1e3))
 
-function multirate_model(substeps, arch=ReactantState(); coefficients=:ConvexLinearMIS6)
+function multirate_model(substeps, arch=ReactantState(); coefficients=:ConvexLinearMIS6, closure=nothing)
     grid = RectilinearGrid(arch; size=(8, 8, 8), halo=(5, 5, 5), extent=(1e3, 1e3, 1e3),
                            topology=(Periodic, Periodic, Bounded))
     dynamics = CompressibleDynamics(SplitExplicitTimeDiscretization(; substeps);
                                     reference_potential_temperature=300)
     microphysics = SaturationAdjustment(; equilibrium=WarmPhaseEquilibrium())
-    model = AtmosphereModel(grid; dynamics, microphysics,
+    model = AtmosphereModel(grid; dynamics, microphysics, closure,
                             timestepper=:MultirateInfinitesimalStep,
                             timestepper_kwargs=(; coefficients))
     if arch isa ReactantState
@@ -155,5 +155,23 @@ end
     Ψʳ₂ = Oceananigans.fields(reactant_multi)
     for name in keys(Ψᶜ₂)
         @test isapprox(Array(interior(Ψᶜ₂[name])), Array(interior(Ψʳ₂[name])); rtol=1e-7, atol=1e-12)
+    end
+end
+
+# A closure that keeps something of each stage needs the stage's index, so its stages are traced one by one
+@testset "Traced MultirateInfinitesimalStep stages are unrolled for a closure that stores them" begin
+    Δt = 0.5
+    closure = SimplifiedHigherOrderClosure()
+    cpu_model = multirate_model(6, CPU(); closure)
+    time_step!(cpu_model, Δt)
+
+    reactant_model = multirate_model(6; closure)
+    @test reactant_model.timestepper.stage[].index === 1
+    Reactant.@jit compile_options=compile_options time_step!(reactant_model, Δt)
+
+    Ψᶜ = Oceananigans.fields(cpu_model)
+    Ψʳ = Oceananigans.fields(reactant_model)
+    for name in keys(Ψᶜ)
+        @test isapprox(Array(interior(Ψᶜ[name])), Array(interior(Ψʳ[name])); rtol=1e-7, atol=1e-12)
     end
 end
