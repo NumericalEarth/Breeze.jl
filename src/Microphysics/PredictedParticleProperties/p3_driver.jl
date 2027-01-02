@@ -987,10 +987,10 @@ function AM.compute_microphysical_tendencies!(p3::P3, model)
 end
 
 #####
-##### Phase relaxation rate (see `AtmosphereModels.phase_relaxation_rate`)
+##### Condensation over the subgrid distribution of the turbulence closure
 #####
 
-AM.reads_supersaturation_statistics(p3::P3) = p3.condensation isa SubgridCondensation
+AM.has_subgrid_condensation(p3::P3) = AM.has_subgrid_condensation(p3.condensation)
 
 #####
 ##### Phase relaxation rate (see `AtmosphereModels.phase_relaxation_rate`)

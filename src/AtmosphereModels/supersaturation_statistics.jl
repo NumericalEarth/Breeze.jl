@@ -131,7 +131,13 @@ supersaturation_statistics_model_fields(model) =
 # their specific values, as within `update_state!`, or their densities
 supersaturation_statistics_model_fields(statistics, model, specific_tracers) = supersaturation_statistics_model_fields(model)
 
-reads_supersaturation_statistics(microphysics) = false
+"""
+$(TYPEDSIGNATURES_WITH_DEFAULTS)
+
+`true` when `microphysics` condenses over the subgrid distribution of the turbulence closure. The closure stores the
+statistics of the vapor excess only for such a scheme.
+"""
+has_subgrid_condensation(microphysics) = false
 
 #####
 ##### Phase relaxation rate

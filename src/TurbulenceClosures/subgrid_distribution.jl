@@ -202,7 +202,7 @@ build_subgrid_cloud_fields(grid, ::Nothing, static_stability, tracer_names, micr
 function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer_names, microphysics)
     energetics = AppliedFluxEnergetics()
     stratification = latent_stratification(static_stability)
-    read_statistics = AtmosphereModels.reads_supersaturation_statistics(microphysics)
+    subgrid_condensation = AtmosphereModels.has_subgrid_condensation(microphysics)
     moments = (τ = ZFaceField(grid), w′³ = ZFaceField(grid),
                θˡⁱ′² = ZFaceField(grid), qᵗ′² = ZFaceField(grid), θˡⁱ′qᵗ′ = ZFaceField(grid),
                w′θˡⁱ′ = ZFaceField(grid), w′qᵗ′ = ZFaceField(grid),
@@ -210,7 +210,7 @@ function build_subgrid_cloud_fields(grid, distribution, static_stability, tracer
     # Only an evaluation of the closure fields reads its time scale τ, and a stage forms and uses up `stage_combination`
     # between two evaluations: one field holds both, unless a budget reads the combination after the next evaluation
     cloud = (aᶜ = CenterField(grid), qˡ = CenterField(grid),
-             vapor_excess_statistics_fields(grid, Val(read_statistics))...,
+             vapor_excess_statistics_fields(grid, Val(subgrid_condensation))...,
              applied_flux_conversion_fields(grid, energetics, microphysics)...,
              stage_combination = stage_energy_budget[] ? CenterField(grid) : moments.τ,
              stored_water = stored_water_fields(grid, distribution),
@@ -266,7 +266,7 @@ ice_center_field(grid, microphysics, C) = AtmosphereModels.holds_ice(microphysic
 # The saturation linearisation over ice and the phase relaxation rates, which the moments of the outside condensate
 # read, and the latent correction unless the phase relaxation is instantaneous
 @inline reads_phase_relaxation_rates(microphysics) =
-    AtmosphereModels.reads_supersaturation_statistics(microphysics) || !AtmosphereModels.instantaneous_phase_relaxation(microphysics)
+    AtmosphereModels.has_subgrid_condensation(microphysics) || !AtmosphereModels.instantaneous_phase_relaxation(microphysics)
 
 function phase_relaxation_fields(grid, microphysics)
     reads_phase_relaxation_rates(microphysics) || return NamedTuple()
@@ -482,7 +482,7 @@ end
 
 # The time scale, the scalar second moments, the fluxes and the unit variance of face k, from the diffusivities, mixing
 # length, static stability and TKE of the closure fields, before the transport of the scalar variances
-@inline function local_subgrid_moments!(m, cl, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, reads_statistics)
+@inline function local_subgrid_moments!(m, cl, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, velocities, subgrid_condensation)
     O = zero(grid_float_type(grid))
     kᶠ = max(k, 2) # the lowest face takes the moments of the face above
     @inbounds begin
@@ -505,7 +505,7 @@ end
         m.w′θˡⁱ′[i, j, k] = w′θˡⁱ′
         m.w′qᵗ′[i, j, k] = w′qᵗ′
     end
-    k > 1 && store_unit_variance!(reads_statistics, cl, i, j, k, grid, d, closure, closure_fields, e, velocities, τ, Kᶜ, Δz)
+    k > 1 && store_unit_variance!(subgrid_condensation, cl, i, j, k, grid, d, closure, closure_fields, e, velocities, τ, Kᶜ, Δz)
     return nothing
 end
 
@@ -531,7 +531,7 @@ end
 
 # The assumed PDF of a cell
 @inline function subgrid_distribution_pdf_cell!(m, cl, i, j, k, grid, d, closure, closure_fields, θ, qᵗ, e, p,
-                                                thermodynamics, reads_statistics)
+                                                thermodynamics, subgrid_condensation)
     w′², moments = cell_distribution_moments(m, i, j, k, grid, d, closure, e)
     thermodynamicsᵏ = level_thermodynamics(thermodynamics, i, j, k)
     @inbounds begin
@@ -539,7 +539,7 @@ end
                                                                  w′², moments)
         cl.aᶜ[i, j, k] = aᶜ
         cl.qˡ[i, j, k] = qˡ
-        store_component_exchange_rate!(reads_statistics, cl, i, j, k, grid, d, closure, closure_fields, e)
+        store_component_exchange_rate!(subgrid_condensation, cl, i, j, k, grid, d, closure, closure_fields, e)
         store_latent_correction_statistics!(latent_stratification(closure.static_stability), cl, i, j, k, d, w′², first(moments),
                                             potential_liquid, components, thermodynamicsᵏ, p[i, j, k])
     end
@@ -558,13 +558,13 @@ end
 end
 
 # The moments of the faces. The faces above the uppermost cells keep the zeros of their fields
-@kernel function _compute_local_subgrid_moments!(closure_fields, grid, closure, e, velocities, s, reads_statistics)
+@kernel function _compute_local_subgrid_moments!(closure_fields, grid, closure, e, velocities, s, subgrid_condensation)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     water = distributed_water(s, grid)
     fields = closure_fields.subgrid_cloud
     local_subgrid_moments!(fields.moments, fields.cloud, i, j, k, grid, closure_ij.subgrid_distribution, closure_ij,
-                           closure_fields, water.θ, water.qᵗ, e, velocities, reads_statistics)
+                           closure_fields, water.θ, water.qᵗ, e, velocities, subgrid_condensation)
 end
 
 # The transport of the scalar variances sweeps the column
@@ -594,23 +594,23 @@ end
     @inbounds m.w′³[i, j, k] = ifelse(k > 1, w′³, zero(w′³))
 end
 
-function compute_subgrid_moments!(closure_fields, closure, model, e, s, reads_statistics, parameters)
+function compute_subgrid_moments!(closure_fields, closure, model, e, s, subgrid_condensation, parameters)
     grid = model.grid
     arch = grid.architecture
-    launch!(arch, grid, parameters, _compute_local_subgrid_moments!, closure_fields, grid, closure, e, model.velocities, s, reads_statistics)
+    launch!(arch, grid, parameters, _compute_local_subgrid_moments!, closure_fields, grid, closure, e, model.velocities, s, subgrid_condensation)
     isnothing(subgrid_distribution(closure).variance_transport) ||
         launch!(arch, grid, column_kernel_parameters(parameters), _transport_scalar_variances!, closure_fields, grid, closure, e, s)
     return nothing
 end
 
 # The assumed PDF is local, and most of the work: a kernel over the cells spreads the levels of a column over threads
-@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, s, reads_statistics)
+@kernel function _compute_subgrid_distribution!(closure_fields, grid, closure, e, s, subgrid_condensation)
     i, j, k = @index(Global, NTuple)
     closure_ij = getclosure(i, j, closure)
     fields = closure_fields.subgrid_cloud
     water = distributed_water(s, grid)
     subgrid_distribution_pdf_cell!(fields.moments, fields.cloud, i, j, k, grid, closure_ij.subgrid_distribution, closure_ij,
-                                   closure_fields, water.θ, water.qᵗ, e, s.p, water.thermodynamics, reads_statistics)
+                                   closure_fields, water.θ, water.qᵗ, e, s.p, water.thermodynamics, subgrid_condensation)
 end
 
 # Evaluate the same halo columns as the diffusivities. Reuse moments only for unchanged inputs.
@@ -619,13 +619,13 @@ function compute_subgrid_distribution!(fields::SubgridCloudFields, closure_field
     grid = model.grid
     e = SpecificValue(model.tracers[TKE_NAME], nothing) # within `update_state!` the tracer holds its specific value
     s = evaluated_state(model, fields.cloud)
-    reads_statistics = Val(AtmosphereModels.reads_supersaturation_statistics(model.microphysics))
+    subgrid_condensation = Val(AtmosphereModels.has_subgrid_condensation(model.microphysics))
     if size(grid, 3) > 1 # a single level has no interior face: its moments stay zero
-        moments && compute_subgrid_moments!(closure_fields, closure, model, e, s, reads_statistics, parameters)
+        moments && compute_subgrid_moments!(closure_fields, closure, model, e, s, subgrid_condensation, parameters)
         launch!(grid.architecture, grid, parameters, _compute_subgrid_third_moment!, closure_fields, grid, closure, e, s)
     end
     launch!(grid.architecture, grid, parameters, _compute_subgrid_distribution!, closure_fields, grid, closure, e, s,
-            reads_statistics)
+            subgrid_condensation)
     statistics && compute_outside_condensate_moments!(fields, closure_fields, model, parameters)
     return nothing
 end
@@ -640,7 +640,7 @@ compute_outside_condensate_moments!(fields, closure_fields, model, parameters) =
 
 # The moments of the condensate outside the distributed water enter only the statistics of the vapor excess
 function compute_outside_condensate_moments!(fields::SubgridCloudFields{<:AppliedFluxEnergetics}, closure_fields, model, parameters)
-    AtmosphereModels.reads_supersaturation_statistics(model.microphysics) || return nothing
+    AtmosphereModels.has_subgrid_condensation(model.microphysics) || return nothing
     grid = model.grid
     launch!(grid.architecture, grid, column_kernel_parameters(parameters), _compute_outside_condensate_moments!, fields.cloud,
             fields.moments, grid, closure_fields.Kᶜ, evaluated_state(model, fields.cloud))

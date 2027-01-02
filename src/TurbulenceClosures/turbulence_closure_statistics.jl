@@ -12,6 +12,9 @@ closure without a subgrid distribution supplies no spread (`σ = 0`): the grid-m
 """
 struct TurbulenceClosureStatistics <: AtmosphereModels.AbstractSupersaturationStatistics end
 
+# Prescribed statistics read nothing from the closure
+AtmosphereModels.has_subgrid_condensation(::SubgridCondensation{<:TurbulenceClosureStatistics}) = true
+
 @inline function AtmosphereModels.supersaturation_statistics(::TurbulenceClosureStatistics, i, j, k, grid,
                                                              closure, closure_fields, model_fields)
     FT = grid_float_type(grid)

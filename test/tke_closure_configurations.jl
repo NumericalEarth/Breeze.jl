@@ -6,6 +6,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze.AtmosphereModels: PrescribedStatistics
 using Breeze.TurbulenceClosures
 using CloudMicrophysics
 using GPUArraysCore: @allowscalar
@@ -56,6 +57,19 @@ end
     @test p.ℂᶜ == 0.1 && p.ℂᵘ == 0.1 && p.ℂᴾ == 0.1
     @test p.ℂˡ₁ == 0.5 && p.ℂˡ₅ == 400
     @test p.ℂʷ₂ == 7 && p.ℂᵍ₁ == 0.4
+end
+
+# Only a P3 that condenses over the closure's distribution needs the statistics of the vapor excess stored
+@testset "P3 with prescribed statistics stores none of the closure's" begin
+    p3(statistics) = P3Microphysics(; condensation = SubgridCondensation(statistics))
+    column(statistics) = trade_cumulus_column(SimplifiedHigherOrderClosure(); microphysics = p3(statistics))
+    stored(model) = keys(model.closure_fields.subgrid_cloud.cloud)
+    @test :ωᵐ ∈ stored(column(TurbulenceClosureStatistics()))
+
+    model = column(PrescribedStatistics(1e-4))
+    @test :ωᵐ ∉ stored(model)
+    time_step!(model, 30)
+    @test all(isfinite, column_values(model.microphysical_fields.ρqᶜˡ))
 end
 
 # A short column: finite, realizable, and equal to the stored regression values, Σ e (m² s⁻²), the largest cloud

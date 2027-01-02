@@ -568,9 +568,10 @@ function BoundaryConditions.fill_halo_regions!(fields::TKEClosureFields, args...
     return nothing
 end
 
-# Without a microphysics to say which statistics it reads, every one is stored
+# Oceananigans' `build_closure_fields` does not pass the microphysics, so the closure stores the statistics that any
+# scheme could read
 struct UnknownMicrophysics end
-AtmosphereModels.reads_supersaturation_statistics(::UnknownMicrophysics) = true
+AtmosphereModels.has_subgrid_condensation(::UnknownMicrophysics) = true
 AtmosphereModels.moisture_prognostic_name(::UnknownMicrophysics) = :ρqᵛ
 
 Oceananigans.TurbulenceClosures.build_closure_fields(grid, clock, tracer_names, bcs, closure::FlavorOfTKEClosure) =
