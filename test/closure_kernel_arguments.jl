@@ -9,6 +9,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Adapt: Adapt, adapt
 using Breeze
+using Breeze.TurbulenceClosures
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
 using Oceananigans
 using Oceananigans.Architectures: convert_to_device

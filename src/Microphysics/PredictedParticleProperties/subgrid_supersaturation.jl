@@ -47,7 +47,7 @@ vapor excess over liquid, ``ωˡ (μ + Γ)``, where ``μ = δqᵛ⁺ˡ`` is the 
 with ``φ`` and ``Φ`` the standard normal density and distribution function, so that
 ``μ + Γ = ⟨\\max(0, δqᵛ⁺ˡ)⟩``. The spread ``σ`` comes from
 `supersaturation_statistics(statistics, ...)`, for instance the closure's own distribution,
-`TurbulenceClosureStatistics()`. For a mixture of Gaussian components with weights
+`Breeze.TurbulenceClosures.TurbulenceClosureStatistics()`. For a mixture of Gaussian components with weights
 ``aᵢ``, offsets ``μᵢ - Σⱼ aⱼ μⱼ`` and spreads ``σᵢ``, ``Γ = Σᵢ aᵢ [σᵢ G(μ̃ᵢ / σᵢ) - μ̃ᵢ]`` with
 ``μ̃ᵢ = μ + μᵢ - Σⱼ aⱼ μⱼ``. As ``σ → 0``, ``Γ → 0`` and the grid-mean rate is recovered.
 

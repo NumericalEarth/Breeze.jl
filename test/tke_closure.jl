@@ -1,6 +1,7 @@
 include(joinpath(@__DIR__, "setup.jl"))
 
 using Breeze
+using Breeze.TurbulenceClosures
 using Breeze.AtmosphereModels: solved_before_other_variables
 using Breeze.AtmosphereModels: materialize_closure
 using Breeze.TurbulenceClosures: TKE_NAME, TKEClosureFields, absorb_stratification_coefficient, dissipationᶜᶜᶜ,

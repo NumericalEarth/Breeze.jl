@@ -6,6 +6,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze.TurbulenceClosures
 using Breeze.Thermodynamics: MoistureMassFractions, temperature_from_potential_temperature,
                              mixture_gas_constant, mixture_heat_capacity
 

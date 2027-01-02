@@ -6,6 +6,7 @@ include(joinpath(@__DIR__, "setup.jl"))
 #####
 
 using Breeze
+using Breeze.TurbulenceClosures
 using Breeze.AtmosphereModels: PrescribedStatistics
 using Breeze.Microphysics.PredictedParticleProperties: PredictedParticleProperties, AerosolActivation, AerosolMode,
                                                        SubgridCondensation, CloudCondensationOnly, AllProcesses,

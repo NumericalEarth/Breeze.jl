@@ -19,10 +19,6 @@ Differences from E3SM and combinations of coefficients that the closure cannot t
 """
 const SimplifiedHigherOrderClosure{TD} = TKEBasedTurbulenceClosure{TD, <:BlendedMixingLength, <:ColumnStabilityDamping,
                                                                    <:Any, <:Any, <:Any, <:DoubleGaussian} where TD
-"""
-A shorter name for [`SimplifiedHigherOrderClosure`](@ref).
-"""
-const SHOC = SimplifiedHigherOrderClosure
 
 shoc_distribution(FT::DataType = Oceananigans.defaults.FloatType; kw...) =
     DoubleGaussian(FT; time_scale = ReturnToIsotropyTimeScale(),
@@ -58,7 +54,8 @@ SimplifiedHigherOrderClosure(FT::DataType; kw...) =
 validate_moment_time_scale(::ColumnStabilityDamping, ::ReturnToIsotropyTimeScale) = nothing
 validate_moment_time_scale(stability_functions, ::ReturnToIsotropyTimeScale) =
     throw(ArgumentError("ReturnToIsotropyTimeScale takes the time scale of the moments from the stability functions, " *
-                        "which $(summary(stability_functions)) do not have; use ColumnStabilityDamping or another time scale."))
+                        "which $(summary(stability_functions)) do not have; use " *
+                        "Breeze.TurbulenceClosures.ColumnStabilityDamping or another time scale."))
 
 function Base.summary(closure::SimplifiedHigherOrderClosure)
     TD = nameof(typeof(time_discretization(closure)))

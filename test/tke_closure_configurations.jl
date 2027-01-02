@@ -7,10 +7,10 @@ include(joinpath(@__DIR__, "setup.jl"))
 
 using Adapt: Adapt
 using Breeze
+using Breeze.TurbulenceClosures
 using CloudMicrophysics
 using GPUArraysCore: @allowscalar
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
-using Breeze.TurbulenceClosures: CondensateFluxFraction, MeanLiquidStratification, ReturnToIsotropyTimeScale, SaturationWeightedStaticStability
 using Oceananigans
 using Oceananigans.Architectures: on_architecture
 using Oceananigans.Grids: topology
@@ -62,7 +62,7 @@ end
     @test isbits(closure)
 
     shoc = SimplifiedHigherOrderClosure()
-    @test shoc isa SimplifiedHigherOrderClosure && SHOC === SimplifiedHigherOrderClosure
+    @test shoc isa SimplifiedHigherOrderClosure
     @test shoc.mixing_length isa BlendedMixingLength
     @test shoc.stability_functions isa ColumnStabilityDamping
     @test shoc.static_stability.fraction.stratification isa MeanLiquidStratification

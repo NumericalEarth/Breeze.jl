@@ -99,18 +99,20 @@ using the local moist density and excludes precipitation, while the loading term
 condensate. ``N²_s`` nearly vanishes
 on a saturated adiabat, so mixing is not shut off inside stratocumulus.
 
-With a `subgrid_distribution` ([`DoubleGaussian`](@ref)) the static stability is
-[`SaturationWeightedStaticStability`](@ref)`(`[`CondensateFluxFraction`](@ref)`())`,
+With a `subgrid_distribution` ([`DoubleGaussian`](@ref Breeze.TurbulenceClosures.DoubleGaussian)) the static stability is
+[`SaturationWeightedStaticStability`](@ref Breeze.TurbulenceClosures.SaturationWeightedStaticStability)`(`[`CondensateFluxFraction`](@ref Breeze.TurbulenceClosures.CondensateFluxFraction)`())`,
 ``N² = (1 - aᴺ) N²_d + aᴺ N²_s`` with the saturated fraction ``aᴺ = w′qᶜ′ / w′s′`` of the distribution
 ([Cuijpers and Duynkerke 1993](@cite CuijpersDuynkerke1993)), here the stratification of the grid-mean state with
 the distribution's mean liquid as its condensate ([`MeanLiquidStratification`](@ref Breeze.TurbulenceClosures.MeanLiquidStratification)).
+The distribution and its components are not exported from `Breeze`: bring them into scope with
+`using Breeze.TurbulenceClosures`.
 
 ### Stability functions
 
 The default is [`RationalStabilityFunction`](@ref),
 ``S(Ri) = C⁰ + (C^± - C⁰) x / (1 + x)`` with ``x = |Ri| / Ri^±``, which is continuous but kinked at
 neutral. The Richardson number is ``Ri = N² / (S² + S²ᵐⁱⁿ)``, with the squared shear ``S²`` and its floor
-``S²ᵐⁱⁿ = 10⁻¹⁰ \, \mathrm{s⁻²}`` of the closure's `shear`, [`GridMeanShear`](@ref). The floor keeps ``Ri``
+``S²ᵐⁱⁿ = 10⁻¹⁰ \, \mathrm{s⁻²}`` of the closure's `shear`, [`GridMeanShear`](@ref Breeze.TurbulenceClosures.GridMeanShear). The floor keeps ``Ri``
 finite and continuous where the shear vanishes, as in uniform or absent wind: there ``N² / S²`` would jump
 between the stable and unstable limits with the sign of a rounding-level ``N²``. With the floor the
 functions pass from neutral to their limits over ``|N²| ∼ Ri^± S²ᵐⁱⁿ``, and where ``S² ≫ S²ᵐⁱⁿ``

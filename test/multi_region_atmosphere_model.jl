@@ -145,8 +145,8 @@ end
 
         compiles_moist_multi_region_model() && exhaustive_tests() &&
         @testset "SHOC applied fluxes across a region boundary" begin
-            single = moist_acoustic_model(grid, SHOC())
-            multi = moist_acoustic_model(xpartitioned_grid, SHOC())
+            single = moist_acoustic_model(grid, SimplifiedHigherOrderClosure())
+            multi = moist_acoustic_model(xpartitioned_grid, SimplifiedHigherOrderClosure())
             step_both!(single, multi, 20, 1)
             test_prognostic_fields_agree(single, multi; rtol=rounding)
         end

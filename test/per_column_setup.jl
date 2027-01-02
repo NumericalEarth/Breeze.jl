@@ -4,6 +4,7 @@
 # Julia 1.11 the compilations of all the closures in one worker reached 25-29 GiB (earlyoom, CI on glw/shoc).
 
 using Breeze
+using Breeze.TurbulenceClosures
 using Breeze.TurbulenceClosures: column_closure
 using Breeze.Microphysics.PredictedParticleProperties: SubgridCondensation, AllProcesses
 using Oceananigans
