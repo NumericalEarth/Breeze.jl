@@ -156,7 +156,7 @@ end
 # built from `liquid_relaxation_decay_factors` as `implicit_liquid_vapor_rates` builds them.
 function linear_stage_rates(activation_vapor_sink, ε, ω, Δt, x, y)
     ωᵃ = ifelse(y > 0, ω, zero(ω))
-    decay = PPP.liquid_relaxation_decay_factors(activation_vapor_sink, Δt, ε, zero(ε), ωᵃ, x, x, y)
+    decay = PPP.liquid_relaxation_decay_factors(activation_vapor_sink, Δt, ε, zero(ε), ωᵃ, x, x, y, x)
     return (; condensation = ε * x / decay.cloud, activation = ωᵃ * y / decay.activation)
 end
 

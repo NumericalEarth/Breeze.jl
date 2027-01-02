@@ -2994,6 +2994,10 @@ interval that need not match that timescale:
   ``s^a`` of the excess that this seed mass is: the decay of the cloud channel is
   ``1 + Δt (ε^l + ε^r + ω^a s^a)``, which is continuous where the droplet number crosses the
   activated number (`ProportionalActivationSink`, the default with aerosol activation). The
+  excess of that share is the one that the slowed channel draws on: the grid-mean excess for
+  rain, and for cloud the excess that cloud liquid sees, which a subgrid distribution of the
+  saturation excess keeps positive where the grid mean is subsaturated, so that the decay is
+  continuous where the grid mean saturates too. The
   original form, `UniformActivationSink`, adds the whole ``ω^a`` as soon as any droplet activates.
   Each update is a convex combination of what the stage leaves of the cloud and a
   non-negative target, applied as the tendency ``(c^+ - c̃) / Δt``, so it neither

@@ -89,16 +89,25 @@ struct UniformActivationSink end
 $(TYPEDEF)
 
 In the implicit relaxation of the liquid vapor exchange, a channel slows the others in
-proportion to the share of the vapor excess `x` that it can exchange. With `xᵢ` the excess that
+proportion to the share of the vapor excess that it can exchange. With `xᵢ` the excess that
 channel `i` relaxes (the vapor excess for rain and for cloud that grows or has enough water to
 saturate the air, the cloud left where it has less, the seed mass of the droplets still to
-activate for activation) and `sᵢ = clamp(xᵢ / x, 0, 1)`,
+activate for activation), `Xᵢ` the vapor excess that it draws on and `sᵢⱼ = clamp(xⱼ / Xᵢ, 0, 1)`,
 
-    rᵢ = ωᵢ xᵢ / (1 + Δt (ωᵢ + Σⱼ≠ᵢ ωⱼ sⱼ)).
+    rᵢ = ωᵢ xᵢ / (1 + Δt (ωᵢ + Σⱼ≠ᵢ ωⱼ sᵢⱼ)).
 
-Each rate is continuous where a channel starts to act (`xᵢ → 0`), no channel passes its own
-target (`Δt rᵢ ≤ xᵢ`), and together they do not carry the vapor past saturation
-(`Δt Σ rᵢ < x` where every `xᵢ ≤ x`). Where every channel sees the whole excess it is
+Rain draws on the grid-mean excess `x`. Cloud and activation draw on the excess `p` that cloud
+liquid sees, all of which rain relaxes too (`sᵢⱼ = 1` for rain `j`): `p` is `x` on the grid mean,
+and `x` with the condensation correlation of the subgrid distribution where the `condensation`
+option supplies one, which is positive in a cell whose distribution is saturated and whose grid
+mean is not.
+
+Each rate is continuous where a channel starts to act (`xᵢ → 0`) and where the grid mean
+saturates: a share changes by a finite amount only where its reference `Xᵢ` changes sign, where
+the rate that it slows vanishes. No channel passes its own target (`Δt rᵢ ≤ xᵢ`), and together
+they do not carry the vapor that they draw on past saturation: `Δt Σ rᵢ < x` on the grid mean
+where every `xᵢ ≤ x`, and with a subgrid distribution cloud and activation take less than `p`
+where both `xᵢ ≤ p`. Where every channel sees the whole excess it is
 [`UniformActivationSink`](@ref).
 
 It is an approximation of the backward-Euler step of the coupled system. For cloud with the

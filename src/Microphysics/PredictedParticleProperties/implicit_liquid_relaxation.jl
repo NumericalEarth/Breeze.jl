@@ -43,8 +43,10 @@
 # How the channels slow one another is the `activation_vapor_sink` option
 # (`liquid_relaxation_decay_factors`):
 # `UniformActivationSink` adds the whole coefficient ωᵃ to the decay of all, as if activation relaxed
-# the whole excess; `ProportionalActivationSink` weights it by the share of the excess that the
-# seed mass is.
+# the whole excess; `ProportionalActivationSink` weights it by the share that the seed mass is of
+# the excess that the slowed channel draws on: the grid-mean excess for rain, and for cloud the
+# excess that cloud liquid sees (`in_cloud_vapor_excess`), which a subgrid distribution keeps
+# positive where the grid mean is subsaturated.
 #
 # Ice deposition, the liquid coating of ice and ice nucleation are left to the explicit rates and
 # their caps in `limit_ice_vapor_rates`. Where ice shares the vapor, the liquid and ice exchange
@@ -324,6 +326,7 @@ end
     saturation_excess = vapor_excess + ξˡ * max(0, c̃)
     equilibrium = liquid_equilibrium_condensate(Γ, saturation_excess, ξˡ, p3.arithmetic)
     cloud_excess = equilibrium - c̃
+    in_cloud_excess = in_cloud_vapor_excess(Γ, rain_excess, ξˡ, p3.arithmetic)
     # Activation relaxes toward its own target (`implicit_cloud_droplet_activation`) at its own
     # rate ωᵃ, drawing on the same vapor as cloud growth and rain: activation, cloud and rain are
     # channels of one implicit relaxation. Each channel takes ωᵢ xᵢ / Dᵢ of its own excess xᵢ
@@ -335,7 +338,10 @@ end
     # that activation relaxed whole, although it takes only its seed mass: a channel that does
     # not act (no supersaturation, or no seed to add) does not slow the others, and one that acts
     # at all slows them by its whole coefficient. With `ProportionalActivationSink` a channel
-    # slows the others by the share of the excess that it takes.
+    # slows another by the share that it takes of the excess that the other draws on: cloud and
+    # activation draw on the excess that cloud liquid sees (`in_cloud_excess`, the vapor excess
+    # with the subgrid correlation Γ, which is positive in a cell whose distribution is saturated
+    # and whose grid mean is not), rain on the grid-mean excess.
     #
     # Activation sees the vapor of the explicit rates (`p3_activation_vapor`): with a subgrid
     # distribution, the mean vapor excess of the part of the cell above its threshold; with
@@ -363,13 +369,13 @@ end
     activation_excess = @withmath p3.arithmetic activation.mass * (1 + Δt * activation.relaxation) / activation.relaxation
     activation_vapor_sink = p3.conditioning.activation_vapor_sink
     decay = liquid_relaxation_decay_factors(activation_vapor_sink, Δt, cloud_relaxation, rain_relaxation, ωᵃᶠ,
-                                            cloud_excess, rain_excess, activation_excess, p3.arithmetic)
+                                            cloud_excess, rain_excess, activation_excess, in_cloud_excess, p3.arithmetic)
     activation_share = @withmath p3.arithmetic activating.fraction * (1 + Δt * ωᵃ) / decay.activation
     seeded = stage_cloud_relaxes(activation_vapor_sink, activation, cloud_excess, c̃)
     cloud_relaxation = seeded_cloud_relaxation(p3.cloud_relaxation, p3, cloud_relaxation, seeded, activation,
                                                activation_share, c̃, stage.nᶜˡ, Δt, ρ, state.Dᵛ)
     decay = liquid_relaxation_decay_factors(activation_vapor_sink, Δt, cloud_relaxation, rain_relaxation, ωᵃᶠ,
-                                            cloud_excess, rain_excess, activation_excess, p3.arithmetic)
+                                            cloud_excess, rain_excess, activation_excess, in_cloud_excess, p3.arithmetic)
     activation_share = @withmath p3.arithmetic activating.fraction * (1 + Δt * ωᵃ) / decay.activation
     activation = (; mass = activation.mass * activation_share, number = activation.number * activation_share)
 
@@ -416,28 +422,60 @@ end
 
 # The decay `Dᵢ` that divides the rate `ωᵢ xᵢ` of each channel of the implicit liquid relaxation:
 # cloud (`εᶜˡ`, `cloud_excess`), rain (`εʳ`, `rain_excess`, the vapor excess over `ξˡ`) and
-# activation (`ωᵃ`, `activation_excess`).
+# activation (`ωᵃ`, `activation_excess`). `in_cloud_excess` is the excess that cloud and activation
+# draw on (`in_cloud_vapor_excess`).
 #
 # `UniformActivationSink`: one decay `1 + Δt Σω` for all, so that a channel slows the others by
 # its whole coefficient as soon as it acts.
 @inline function liquid_relaxation_decay_factors(::UniformActivationSink, Δt, εᶜˡ, εʳ, ωᵃ,
-                                                 cloud_excess, rain_excess, activation_excess, arithmetic = IEEEArithmetic())
+                                                 cloud_excess, rain_excess, activation_excess, in_cloud_excess,
+                                                 arithmetic = IEEEArithmetic())
     shared_decay = 1 + Δt * (εᶜˡ + εʳ + ωᵃ)
     return (; cloud = shared_decay, rain = shared_decay, activation = shared_decay)
 end
 
-# `ProportionalActivationSink`: a channel slows the others by the share `sᵢ` of the vapor excess
-# that it relaxes, and itself by its whole coefficient. Rain relaxes the whole excess. Cloud
-# relaxes less where it evaporates and holds less water than the deficit, and activation where
-# the seed mass of the droplets still to activate is less than the excess.
+# `ProportionalActivationSink`: a channel slows itself by its whole coefficient, and another by
+# the share `clamp(xⱼ / X, 0, 1)` that its excess `xⱼ` is of the excess `X` that the other draws on.
+# Cloud and activation draw on the excess `p` that cloud liquid sees, `in_cloud_excess`, and rain,
+# which falls through the whole cell, on the grid-mean excess `x`, `rain_excess`:
+#
+#     slowed by      cloud        rain    activation
+#     cloud            .            1      xᵃ / p
+#     rain          xᶜˡ / x         .      xᵃ / x
+#     activation    xᶜˡ / p         1        .
+#
+# Rain relaxes all of the excess that cloud liquid sees. Cloud relaxes less than the excess where
+# it evaporates and holds less water than the deficit, and activation where the seed mass of the
+# droplets still to activate is less than the excess.
+#
+# A share is discontinuous only where its reference `X` changes sign, and there the rate that it
+# slows vanishes (cloud at `p = 0`, rain at `x = 0`), so every rate is continuous in `x`, `p` and
+# `xᵃ`. Measured against `x` alone, the shares that slow cloud and activation would jump where the
+# grid mean saturates, where a subgrid distribution keeps both acting (`p > 0`). Without one
+# `p` is `x` itself, and the three decays are those of one reference.
+#
+# With `aⱼ = Δt ωⱼ xⱼ / X`, every decay is at least `1 + Σⱼ aⱼ` over the channels that draw on `X`
+# with `0 ≤ xⱼ ≤ X`, so together they take `Δt Σ rⱼ ≤ X Σ aⱼ / (1 + Σ aⱼ) < X` for any `Δt`: cloud
+# and activation less than `p`, and with condensing rain less than `max(p, x)`.
 @inline function liquid_relaxation_decay_factors(::ProportionalActivationSink, Δt, εᶜˡ, εʳ, ωᵃ,
-                                                 cloud_excess, rain_excess, activation_excess, arithmetic = IEEEArithmetic())
+                                                 cloud_excess, rain_excess, activation_excess, in_cloud_excess,
+                                                 arithmetic = IEEEArithmetic())
     sᶜˡ = excess_share(cloud_excess, rain_excess, arithmetic)
     sᵃ = excess_share(activation_excess, rain_excess, arithmetic)
-    return (; cloud = 1 + Δt * (εᶜˡ + εʳ + ωᵃ * sᵃ),
+    sᶜˡ⁺ = excess_share(cloud_excess, in_cloud_excess, arithmetic)
+    sᵃ⁺ = excess_share(activation_excess, in_cloud_excess, arithmetic)
+    return (; cloud = 1 + Δt * (εᶜˡ + εʳ + ωᵃ * sᵃ⁺),
             rain = 1 + Δt * (εʳ + εᶜˡ * sᶜˡ + ωᵃ * sᵃ),
-            activation = 1 + Δt * (ωᵃ + εᶜˡ * sᶜˡ + εʳ))
+            activation = 1 + Δt * (ωᵃ + εᶜˡ * sᶜˡ⁺ + εʳ))
 end
+
+# The excess that cloud liquid sees, over `ξˡ`: the vapor excess `rain_excess` of the grid mean, with
+# the subgrid condensation correlation Γ where the `condensation` option supplies one. It is what
+# the cloud relaxes where it grows or holds enough water (`cloud_excess` is `max(p, -c̃)`), and the
+# excess of the part of the cell in which droplets activate is part of it.
+@inline in_cloud_vapor_excess(::Nothing, rain_excess, ξˡ, arithmetic = IEEEArithmetic()) = rain_excess
+@inline in_cloud_vapor_excess(Γ, rain_excess, ξˡ, arithmetic = IEEEArithmetic()) =
+    @withmath arithmetic rain_excess + Γ / ξˡ
 
 # The share `clamp(xᵢ / x, 0, 1)` of the excess `x` that a channel with excess `xᵢ` relaxes:
 # zero where they have opposite signs, and where there is no excess.

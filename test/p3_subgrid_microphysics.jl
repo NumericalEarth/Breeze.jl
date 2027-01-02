@@ -135,10 +135,133 @@ end
         @test below.ccn_activation_number > 0
         @test below.condensation > 0
         @test above.condensation > 0
-        # TODO: with `ProportionalActivationSink` the share of the excess that activation takes (`excess_share`) is
-        # that of the grid-mean excess, so the decay of the cloud channel jumps where the grid mean saturates.
-        if activation_vapor_sink isa PPP.UniformActivationSink
-            @test below.condensation ≈ above.condensation rtol = 0.1
+        # The shares of the excess that slow cloud and activation (`liquid_relaxation_decay_factors`) are those of the
+        # excess that cloud liquid sees, which does not change sign where the grid mean saturates
+        @test below.condensation ≈ above.condensation rtol = 0.1
+        @test below.ccn_activation_number ≈ above.ccn_activation_number rtol = 0.1
+    end
+end
+
+# The step of `f` that is left in [a, b] after bisection toward the half with the larger step: a finite step of `f`
+# survives it, a steep slope does not
+function surviving_step(f, a, b; iterations = 40)
+    fa, fb = f(a), f(b)
+    for _ in 1:iterations
+        m = (a + b) / 2
+        (m == a) | (m == b) && break
+        fm = f(m)
+        if abs(fm - fa) >= abs(fb - fm)
+            b, fb = m, fm
+        else
+            a, fa = m, fm
+        end
+    end
+    return abs(fb - fa)
+end
+
+@testset "P3 subgrid microphysics: the implicit liquid rates have no step in the grid-mean excess" begin
+    # Cloud condensation, activation and the vapor exchange of rain in a sweep of the grid-mean saturation ratio
+    # through saturation, with and without cloud and rain: the largest step between neighbors of the sweep does
+    # not survive bisection. With the shares of the shared decay measured against the grid-mean excess, condensation
+    # and activation changed by a finite factor where the grid mean saturates.
+    constants = ThermodynamicConstants(Float64)
+    qᵛ⁺ = cell_saturation(9.5e-3, constants)
+    condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses())
+    p3 = P3Microphysics(Float64; aerosol = AerosolActivation(AerosolMode()), condensation)
+    @test p3.conditioning.activation_vapor_sink isa PPP.ProportionalActivationSink
+    quantities = (r -> r.condensation, r -> r.ccn_activation_number, r -> r.rain_condensation - r.rain_evaporation)
+    for width in (1e-3, 1e-2, 3e-2), Δt in (1.0, 5.0, 30.0)
+        for (qᶜˡ, nᶜˡ, qʳ) in ((0.0, 0.0, 0.0), (1e-4, 2e7, 0.0), (0.0, 0.0, 1e-4), (1e-4, 2e7, 1e-4))
+            stage = LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, true)
+            rates(S) = cell_rates(p3, (1 + S) * qᵛ⁺, qᶜˡ, constants; qʳ, statistics = gaussian(width * qᵛ⁺), nᶜˡ, stage)
+            sweep = range(-2 * width, 2 * width, 201)
+            sampled = map(rates, sweep)
+            @test all(r -> qᶜˡ + Δt * (r.condensation + r.ccn_activation_mass) >= 0, sampled)
+            for quantity in quantities
+                series = map(quantity, sampled)
+                scale = maximum(abs, series)
+                scale > 0 || continue
+                i = argmax(abs.(diff(series)))
+                @test surviving_step(S -> quantity(rates(S)), sweep[i], sweep[i+1]) < 1e-6 * scale
+            end
+        end
+    end
+end
+
+@testset "P3 subgrid microphysics: the shared decay of the liquid relaxation" begin
+    proportional, uniform = PPP.ProportionalActivationSink(), PPP.UniformActivationSink()
+    decays(sink, Δt, εᶜˡ, εʳ, ωᵃ, xᶜˡ, x, xᵃ, p) = PPP.liquid_relaxation_decay_factors(sink, Δt, εᶜˡ, εʳ, ωᵃ, xᶜˡ, x, xᵃ, p)
+    for Δt in (1.0, 5.0, 30.0, 1e4), εᶜˡ in (0.0, 0.3, 50.0), εʳ in (0.0, 1e-2, 2.0), ω in (0.05, 1.0), c̃ in (0.0, 1e-5, 1e-3)
+        # Cloud that grows and droplets that activate on the excess p that cloud liquid sees, at any grid-mean excess x
+        p = 1e-4
+        for x in p .* (-3, -0.3, -1e-9, 0, 1e-9, 0.3, 1, 2), xᵃ in p .* (0, 1e-3, 0.5, 1)
+            ωᵃ = ifelse(xᵃ > 0, ω, 0.0)
+            D = decays(proportional, Δt, εᶜˡ, εʳ, ωᵃ, p, x, xᵃ, p)
+            # Every channel is slowed by its whole coefficient, and no channel by more than every coefficient (to round-off)
+            U = decays(uniform, Δt, εᶜˡ, εʳ, ωᵃ, p, x, xᵃ, p)
+            @test 1 + Δt * εᶜˡ <= D.cloud <= U.cloud * (1 + 4 * eps())
+            @test 1 + Δt * εʳ <= D.rain <= U.rain * (1 + 4 * eps())
+            @test 1 + Δt * ωᵃ <= D.activation <= U.activation * (1 + 4 * eps())
+            cloud, rain, activation = εᶜˡ * p / D.cloud, εʳ * x / D.rain, ωᵃ * xᵃ / D.activation
+            # Together cloud and activation take less than the excess that cloud liquid sees, and with rain that
+            # condenses less than the larger of the two excesses; rain stays on its side of saturation
+            @test Δt * (cloud + activation) < p
+            @test Δt * (cloud + activation + max(0, rain)) < max(p, x)
+            @test Δt * abs(rain) <= abs(x) && rain * x >= 0
+            # The decays of cloud and activation do not depend on the grid-mean excess: no step where it changes sign
+            @test D.cloud == decays(proportional, Δt, εᶜˡ, εʳ, ωᵃ, p, -x, xᵃ, p).cloud
+            @test D.activation == decays(proportional, Δt, εᶜˡ, εʳ, ωᵃ, p, -x, xᵃ, p).activation
+            # A channel that does not act does not slow the others
+            @test xᵃ > 0 || (D.cloud == 1 + Δt * (εᶜˡ + εʳ) && D.rain <= 1 + Δt * (εʳ + εᶜˡ))
+            resting = decays(proportional, Δt, εᶜˡ, εʳ, ωᵃ, 0.0, x, xᵃ, p)
+            @test resting.rain <= 1 + Δt * (εʳ + ωᵃ) && resting.activation == 1 + Δt * (ωᵃ + εʳ)
+            # As the seed mass still to activate vanishes, the decays tend to those without activation
+            trace = decays(proportional, Δt, εᶜˡ, εʳ, ω, p, x, 1e-12 * p, p)
+            @test trace.cloud ≈ 1 + Δt * (εᶜˡ + εʳ) rtol = 2e-12 * Δt * ω + 4 * eps()
+            quiet = decays(proportional, Δt, εᶜˡ, εʳ, 0.0, p, x, 0.0, p)
+            @test abs(x) < 1e-6 * p || isapprox(trace.rain, quiet.rain; rtol = 1e-4)
+        end
+        # Cloud that evaporates, on the deficit p that it sees or on the water it holds, with rain on the grid mean
+        for p in (-1e-6, -1e-4, -1e-2), x in p .* (0.3, 1, 3)
+            xᶜˡ = max(p, -c̃)
+            D = decays(proportional, Δt, εᶜˡ, εʳ, 0.0, xᶜˡ, x, 0.0, p)
+            cloud, rain = εᶜˡ * xᶜˡ / D.cloud, εʳ * x / D.rain
+            @test c̃ + Δt * cloud >= 0
+            @test c̃ == 0 || c̃ + Δt * cloud > 0
+            @test Δt * abs(cloud) <= abs(p)
+            @test xᶜˡ < x || Δt * abs(cloud + rain) < abs(x)
+        end
+        # Without a subgrid distribution cloud liquid sees the grid-mean excess: the decays of one reference
+        for x in (-2e-4, -1e-7, 1e-7, 3e-4), xᵃ in (0.0, 1e-9, 1e-5, 1e-3)
+            xᶜˡ = max(x, -c̃)
+            ωᵃ = ifelse((xᵃ > 0) & (x > 0), ω, 0.0)
+            D = decays(proportional, Δt, εᶜˡ, εʳ, ωᵃ, xᶜˡ, x, xᵃ, x)
+            sᶜˡ, sᵃ = clamp(xᶜˡ / x, 0, 1), clamp(xᵃ / x, 0, 1)
+            @test D === (; cloud = 1 + Δt * (εᶜˡ + εʳ + ωᵃ * sᵃ), rain = 1 + Δt * (εʳ + εᶜˡ * sᶜˡ + ωᵃ * sᵃ),
+                         activation = 1 + Δt * (ωᵃ + εᶜˡ * sᶜˡ + εʳ))
+        end
+    end
+    @test PPP.in_cloud_vapor_excess(nothing, 1.5e-4, 1.8) === 1.5e-4
+    @test PPP.in_cloud_vapor_excess(9e-5, -1.5e-4, 1.8) ≈ (9e-5 - 1.8 * 1.5e-4) / 1.8
+end
+
+@testset "P3 subgrid microphysics: the implicit liquid rates of a narrow distribution are those of the grid mean" begin
+    constants = ThermodynamicConstants(Float64)
+    qᵛ⁺ = cell_saturation(9.5e-3, constants)
+    aerosol = AerosolActivation(AerosolMode())
+    condensation = SubgridCondensation(PrescribedStatistics(0.0); processes = AllProcesses())
+    for activation_vapor_sink in (PPP.ProportionalActivationSink(), PPP.UniformActivationSink())
+        grid_mean = P3Microphysics(Float64; aerosol, activation_vapor_sink)
+        p3 = P3Microphysics(Float64; aerosol, condensation, activation_vapor_sink)
+        for S in (-1e-2, -2e-3, 2e-3, 1e-2), Δt in (1.0, 5.0, 30.0), (qᶜˡ, nᶜˡ, qʳ) in ((0.0, 0.0, 0.0), (1e-4, 2e7, 1e-4))
+            stage = LiquidRelaxationStage(Δt, qᶜˡ, nᶜˡ, true)
+            reference = cell_rates(grid_mean, (1 + S) * qᵛ⁺, qᶜˡ, constants; qʳ, nᶜˡ, stage)
+            for (width, rtol) in ((1e-5, 1e-2), (1e-7, 1e-4))
+                rates = cell_rates(p3, (1 + S) * qᵛ⁺, qᶜˡ, constants; qʳ, statistics = gaussian(width * qᵛ⁺), nᶜˡ, stage)
+                for name in (:condensation, :ccn_activation_number, :ccn_activation_mass, :rain_condensation, :rain_evaporation)
+                    @test getproperty(rates, name) ≈ getproperty(reference, name) rtol = rtol atol = 1e-20
+                end
+            end
         end
     end
 end
